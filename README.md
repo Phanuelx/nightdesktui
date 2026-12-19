@@ -62,8 +62,8 @@ sudo apt install python3 python3-gi python3-psutil python3-pil \
 ## Install
 
 ```sh
-git clone <your-repo-url> night-desk-tui
-cd night-desk-tui
+git clone <your-repo-url> nightdesktui
+cd nightdesktui
 ./install.sh
 ```
 
