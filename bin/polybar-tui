@@ -1,0 +1,551 @@
+#!/usr/bin/env python3
+"""Resident TUI panel host for Polybar.
+
+Runs one VTE terminal in a small always-on-top window. The apps, wifi,
+calendar, dashboard and files views are switched over a Unix socket.
+"""
+import json
+import os
+import socket
+import sys
+import time
+
+HOME = os.path.expanduser("~")
+SOCKET = os.path.join(HOME, ".cache", "polybar-tui.sock")
+LOCK = os.path.join(HOME, ".cache", "polybar-tui.lock")
+X11_ABOVE = os.path.join(HOME, ".config", "polybar", "helpers", "x11-above")
+
+APPS_UI = os.path.join(HOME, ".local/bin/polybar-apps-curses")
+CAL_UI = os.path.join(HOME, ".local/bin/polybar-calendar-curses")
+DASH_UI = os.path.join(HOME, ".local/bin/polybar-dashboard-curses")
+FILES_UI = os.path.join(HOME, ".local/bin/polybar-files-curses")
+COLORS_JSON = os.path.join(HOME, ".config", "polybar", "colors.json")
+
+FALLBACK = {
+    "background": "#0d1319",
+    "foreground": "#e6e8ea",
+    "separator": "#2f465b",
+    "ansi": [
+        "#0d1319", "#dd9488", "#97d8cc", "#e7dda6",
+        "#96afd9", "#cba3dc", "#a6e2e7", "#e6e8ea",
+        "#5b7995", "#dd9488", "#b1e2d9", "#efe8c2",
+        "#b0c3e2", "#dda6d1", "#c2ebef", "#ffffff",
+    ],
+}
+
+
+def load_palette():
+    try:
+        with open(COLORS_JSON, encoding="utf-8") as fh:
+            data = json.load(fh)
+        if len(data.get("ansi", [])) >= 16:
+            return data
+    except Exception:
+        pass
+    return FALLBACK
+
+
+PALETTE_DATA = load_palette()
+PANEL_BG = PALETTE_DATA.get("background", FALLBACK["background"])
+PANEL_FG = PALETTE_DATA.get("foreground", FALLBACK["foreground"])
+PANEL_SEP = PALETTE_DATA.get("separator", FALLBACK["separator"])
+ANSI = PALETTE_DATA.get("ansi", FALLBACK["ansi"])
+
+KINDS = {
+    "apps": {
+        "argv": [sys.executable, APPS_UI],
+        "title": "Applications",
+        "width": 820,
+        "height": 720,
+        "cols": 84,
+        "rows": 32,
+        "anchor": "left",
+    },
+    "wifi": {
+        "argv": ["nmtui"],
+        "title": "Wi-Fi",
+        "width": 820,
+        "height": 560,
+        "cols": 84,
+        "rows": 26,
+        "anchor": "center",
+    },
+    "calendar": {
+        "argv": [sys.executable, CAL_UI],
+        "title": "Date & Time",
+        "width": 560,
+        "height": 500,
+        "cols": 52,
+        "rows": 21,
+        "anchor": "right",
+    },
+    "dashboard": {
+        "argv": [sys.executable, DASH_UI],
+        "title": "TUI Panel",
+        "width": 1220,
+        "height": 800,
+        "cols": 120,
+        "rows": 35,
+        "anchor": "center",
+    },
+    "files": {
+        "argv": [sys.executable, FILES_UI],
+        "title": "Files",
+        "width": 1320,
+        "height": 860,
+        "cols": 132,
+        "rows": 38,
+        "anchor": "center",
+    },
+}
+
+
+def send_command(command):
+    try:
+        client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        client.settimeout(0.25)
+        client.connect(SOCKET)
+        client.sendall((command + "\n").encode())
+        client.close()
+        return True
+    except OSError:
+        return False
+
+
+# Fast path: don't import GTK if the resident host is already running.
+if __name__ == "__main__" and "--daemon" not in sys.argv:
+    args = sys.argv[1:]
+    requested = next((arg for arg in args if arg in KINDS), "apps")
+    extra = None
+    try:
+        pos = args.index(requested)
+        if len(args) > pos + 1:
+            extra = args[pos + 1]
+    except ValueError:
+        pass
+    if extra is not None:
+        payload = json.dumps({"cmd": "open", "kind": requested, "path": extra})
+        if send_command(payload):
+            sys.exit(0)
+    if send_command(f"toggle {requested}"):
+        sys.exit(0)
+
+import atexit
+import fcntl
+import signal
+import subprocess
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+gi.require_version("Pango", "1.0")
+gi.require_version("Vte", "2.91")
+from gi.repository import Gdk, Gio, GLib, Gtk, Pango, Vte
+
+CSS = f"""
+window {{
+    background-color: {PANEL_BG};
+}}
+.panel {{
+    background-color: {PANEL_BG};
+    border: 1px solid {PANEL_SEP};
+    border-radius: 12px;
+}}
+vte-terminal {{
+    background-color: {PANEL_BG};
+}}
+vte-terminal scrollbar {{
+    opacity: 0;
+    min-width: 0;
+}}
+""".encode()
+
+# ANSI palette comes from colors.json (loaded above).
+
+# Newt/nmtui defaults to a bright blue screen; pull it into the Dusk palette.
+NEWT_COLORS = (
+    "root=white,black:window=white,black:border=blue,black:"
+    "shadow=black,black:title=blue,black:button=white,black:"
+    "actbutton=black,blue:compactbutton=white,black:"
+    "actcompactbutton=black,blue:checkbox=white,black:"
+    "actcheckbox=black,blue:entry=white,black:label=white,black:"
+    "listbox=white,black:actlistbox=black,magenta:"
+    "emptylistbox=white,black:textbox=white,black:"
+    "acttextbox=black,blue:helpline=white,black:roottext=white,black"
+)
+
+
+def rgba(value):
+    color = Gdk.RGBA()
+    color.parse(value)
+    return color
+
+
+class TuiHost:
+    def __init__(self):
+        self.win = None
+        self.term = None
+        self.term_box = None
+        self.visible = False
+        self.ready = False
+        self.focused = False
+        self.hidden_at = 0.0
+        self.last_hidden_kind = None
+        self.current_kind = None
+        self.child_pid = None
+        self.expect_child = False
+        self.pending_extra = None
+        self.show_gen = 0
+        self.build()
+
+    def build(self):
+        self.win = Gtk.Window()
+        self.win.set_name("tui-panel")
+        self.win.set_title("Polybar TUI")
+        self.win.set_decorated(False)
+        self.win.set_resizable(True)
+        self.win.set_skip_taskbar_hint(True)
+        self.win.set_skip_pager_hint(True)
+        self.win.set_keep_above(True)
+        self.win.set_type_hint(Gdk.WindowTypeHint.UTILITY)
+        self.win.set_default_size(760, 640)
+
+        screen = self.win.get_screen()
+        provider = Gtk.CssProvider()
+        provider.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_screen(
+            screen, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+        panel = Gtk.EventBox()
+        panel.get_style_context().add_class("panel")
+        self.win.add(panel)
+
+        self.term_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        self.term_box.set_border_width(9)
+        panel.add(self.term_box)
+
+        self.win.connect("focus-in-event", self.on_focus_in)
+        self.win.connect("focus-out-event", self.on_focus_out)
+        self.win.connect("delete-event", self.on_delete)
+        self.win.connect("destroy", lambda *_a: Gtk.main_quit())
+
+    # Terminal setup
+    def destroy_terminal(self):
+        term = self.term
+        self.expect_child = False
+        pid = self.child_pid
+        self.child_pid = None
+        self.term = None
+        if pid:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        if term is not None:
+            try:
+                self.term_box.remove(term)
+            except Exception:
+                pass
+            term.destroy()
+
+    def make_terminal(self, kind):
+        cfg = KINDS[kind]
+        term = Vte.Terminal()
+        term.set_font(Pango.FontDescription.from_string(
+            "BlexMono Nerd Font 11"))
+        term.set_colors(rgba(PANEL_FG), rgba(PANEL_BG),
+                        [rgba(c) for c in ANSI])
+        try:
+            term.set_clear_background(False)
+            term.set_color_background(rgba(PANEL_BG))
+            term.set_color_cursor(rgba(ANSI[13]))
+            term.set_cursor_blink_mode(Vte.CursorBlinkMode.ON)
+            term.set_cursor_shape(Vte.CursorShape.BLOCK)
+            term.set_scrollback_lines(0)
+        except Exception:
+            pass
+        term.set_size(cfg["cols"], cfg["rows"])
+        term.connect("child-exited", self.on_child_exited)
+        self.term_box.pack_start(term, True, True, 0)
+        term.show()
+        self.term = term
+        return term
+
+    def spawn_child(self):
+        cfg = KINDS[self.current_kind]
+        env = dict(os.environ)
+        env["TERM"] = "xterm-256color"
+        env["COLORTERM"] = "truecolor"
+        if self.current_kind == "wifi":
+            env["NEWT_COLORS"] = NEWT_COLORS
+        envv = [f"{key}={value}" for key, value in env.items()]
+        argv = list(cfg["argv"])
+        if self.current_kind == "files" and self.pending_extra:
+            argv.append(self.pending_extra)
+        self.pending_extra = None
+        self.expect_child = True
+        try:
+            self.term.feed("\x1b[2J\x1b[H")
+        except Exception:
+            pass
+        try:
+            self.term.spawn_async(
+                pty_flags=Vte.PtyFlags.DEFAULT,
+                working_directory=HOME,
+                argv=argv,
+                envv=envv,
+                spawn_flags=GLib.SpawnFlags.SEARCH_PATH,
+                child_setup=None,
+                timeout=-1,
+                cancellable=None,
+                callback=self.on_spawn,
+                user_data=None,
+            )
+        except Exception as exc:
+            print(f"spawn failed: {exc}", flush=True)
+            self.expect_child = False
+
+    def on_spawn(self, term, pid, error, _user_data):
+        if term is not self.term:
+            if pid:
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+            return
+        if error:
+            self.expect_child = False
+            try:
+                self.term.feed(f"\r\nFailed to start TUI: {error}\r\n")
+            except Exception:
+                pass
+            return
+        if not self.expect_child:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            return
+        self.child_pid = pid
+
+    def on_child_exited(self, term, _status):
+        if term is not self.term:
+            return
+        self.child_pid = None
+        self.expect_child = False
+        if self.visible:
+            self.hide()
+
+    # Panel lifecycle
+    def position(self):
+        cfg = KINDS[self.current_kind]
+        display = Gdk.Display.get_default()
+        target = None
+        for i in range(display.get_n_monitors()):
+            geo = display.get_monitor(i).get_geometry()
+            if target is None or geo.y > target.y:
+                target = geo
+        if target is None:
+            return False
+        width = cfg["width"]
+        height = cfg["height"]
+        if cfg["anchor"] == "left":
+            x = target.x + 8
+        elif cfg["anchor"] == "center":
+            x = target.x + (target.width - width) // 2
+        else:
+            x = target.x + target.width - width - 8
+        y = target.y + target.height - 34 - height - 6
+        x = max(target.x + 8, x)
+        y = max(target.y + 8, y)
+        self.win.move(x, y)
+        return False
+
+    def _mark_ready(self, generation):
+        if generation == self.show_gen:
+            self.ready = True
+        return False
+
+    def _focus_terminal(self):
+        if self.term is not None:
+            self.win.present()
+            self.term.grab_focus()
+        return False
+
+    def _raise_above(self):
+        try:
+            wid = self.win.get_window().get_xid()
+            subprocess.run([X11_ABOVE, hex(wid)],
+                           stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL,
+                           timeout=2, check=False)
+        except Exception:
+            pass
+        return False
+
+    def show_kind(self, kind, force=False, extra=None):
+        now = time.monotonic()
+        if (not force and self.last_hidden_kind == kind and
+                self.hidden_at and now - self.hidden_at < 0.35):
+            return
+
+        cfg = KINDS[kind]
+        self.current_kind = kind
+        self.pending_extra = extra
+        self.win.set_title(cfg["title"])
+        self.win.resize(cfg["width"], cfg["height"])
+        self.destroy_terminal()
+        self.make_terminal(kind)
+        self.win.show_all()
+        self.position()
+        self.win.present()
+        self.term.grab_focus()
+        self.spawn_child()
+        self.visible = True
+        self.ready = False
+        self.focused = False
+        self.hidden_at = 0.0
+        self.show_gen += 1
+        generation = self.show_gen
+        GLib.timeout_add(450, lambda: self._mark_ready(generation))
+        GLib.idle_add(self.position)
+        GLib.timeout_add(80, self.position)
+        GLib.timeout_add(120, self._focus_terminal)
+        GLib.idle_add(self._raise_above)
+
+    def hide(self):
+        if not self.visible:
+            return
+        self.visible = False
+        self.ready = False
+        self.focused = False
+        self.hidden_at = time.monotonic()
+        self.last_hidden_kind = self.current_kind
+        self.current_kind = None
+        self.destroy_terminal()
+        self.win.hide()
+
+    def toggle(self, kind):
+        if self.visible and self.current_kind == kind:
+            self.hide()
+            return
+        if self.visible:
+            self.hide()
+            self.show_kind(kind, force=True, extra=None)
+            return
+        self.show_kind(kind, extra=None)
+
+    def open_kind(self, kind, extra=None):
+        if kind not in KINDS:
+            return
+        self.show_kind(kind, force=True, extra=extra)
+
+    def on_focus_in(self, _win, _event):
+        self.focused = True
+        return False
+
+    def on_focus_out(self, _win, _event):
+        if self.ready and self.focused:
+            self.hide()
+        return False
+
+    def on_delete(self, *_args):
+        # Super+Q / Alt+F4 on the panel should hide it, not kill the resident host.
+        self.hide()
+        return True
+
+
+def acquire_lock():
+    os.makedirs(os.path.dirname(LOCK), exist_ok=True)
+    lock_fd = open(LOCK, "a+")
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        lock_fd.close()
+        return None
+    lock_fd.seek(0)
+    lock_fd.truncate()
+    lock_fd.write(str(os.getpid()))
+    lock_fd.flush()
+    return lock_fd
+
+
+def run(initial_kind, daemon_mode):
+    lock_fd = acquire_lock()
+    if lock_fd is None:
+        if not daemon_mode:
+            for _ in range(10):
+                if send_command(f"toggle {initial_kind}"):
+                    return
+                time.sleep(0.05)
+        return
+
+    try:
+        os.unlink(SOCKET)
+    except OSError:
+        pass
+
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(SOCKET)
+    os.chmod(SOCKET, 0o600)
+    server.listen(5)
+    server.setblocking(False)
+
+    host = TuiHost()
+    if not daemon_mode:
+        host.show_kind(initial_kind, force=True)
+
+    def on_accept(_fd, _condition):
+        try:
+            conn, _addr = server.accept()
+            conn.settimeout(0.2)
+            data = conn.recv(4096).decode(errors="ignore").strip()
+            conn.close()
+            if data.startswith("{"):
+                try:
+                    msg = json.loads(data)
+                except Exception:
+                    msg = {}
+                if msg.get("cmd") == "open" and msg.get("kind") in KINDS:
+                    host.open_kind(msg["kind"], extra=msg.get("path"))
+                return True
+            parts = data.split()
+            if len(parts) == 2 and parts[0] == "toggle" and parts[1] in KINDS:
+                host.toggle(parts[1])
+            elif data == "quit":
+                Gtk.main_quit()
+        except Exception:
+            pass
+        return True
+
+    GLib.io_add_watch(server.fileno(), GLib.IO_IN, on_accept)
+
+    def cleanup():
+        host.destroy_terminal()
+        try:
+            server.close()
+        except Exception:
+            pass
+        try:
+            os.unlink(SOCKET)
+        except OSError:
+            pass
+        try:
+            lock_fd.close()
+        except Exception:
+            pass
+
+    atexit.register(cleanup)
+    try:
+        Gtk.main()
+    finally:
+        cleanup()
+
+
+if __name__ == "__main__":
+    daemon_mode = "--daemon" in sys.argv
+    requested = next((arg for arg in sys.argv[1:] if arg in KINDS), "apps")
+    signal.signal(signal.SIGTERM, lambda *_a: Gtk.main_quit())
+    signal.signal(signal.SIGINT, lambda *_a: Gtk.main_quit())
+    run(initial_kind=requested, daemon_mode=daemon_mode)

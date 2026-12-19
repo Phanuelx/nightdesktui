@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Polybar TUI Host
+Comment=Resident host for the Polybar TUI panels
+Exec=/bin/sh -c "exec ~/.local/bin/polybar-tui --daemon"
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true

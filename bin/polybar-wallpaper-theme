@@ -1,0 +1,503 @@
+#!/usr/bin/env python3
+"""Derive the Polybar/TUI palette from the active wallpaper.
+
+Writes ~/.config/polybar/colors.ini (Polybar), colors.sh (bar scripts) and
+colors.json (VTE host), then restarts the bar and TUI host when the wallpaper
+changes.
+"""
+import colorsys
+import fcntl
+import json
+import math
+import os
+import signal
+import subprocess
+import sys
+import time
+
+from PIL import Image
+
+HOME = os.path.expanduser("~")
+CONF = os.path.join(HOME, ".config", "polybar")
+COLORS_INI = os.path.join(CONF, "colors.ini")
+COLORS_SH = os.path.join(CONF, "colors.sh")
+COLORS_JSON = os.path.join(CONF, "colors.json")
+STATE = os.path.join(HOME, ".cache", "polybar-wallpaper-theme.state")
+LOCK = os.path.join(HOME, ".cache", "polybar-wallpaper-theme.lock")
+LOG = os.path.join(HOME, ".cache", "polybar-wallpaper-theme.log")
+TUI_LOCK = os.path.join(HOME, ".cache", "polybar-tui.lock")
+TUI_BIN = os.path.join(HOME, ".local", "bin", "polybar-tui")
+MONITOR = os.environ.get("POLYBAR_THEME_MONITOR", "DP-0")
+
+# Fallback: the hand-tuned Dusk palette.
+FALLBACK = {
+    "background": "#0f141b",
+    "background-alt": "#141a26",
+    "surface": "#1a2230",
+    "surface-hi": "#28344a",
+    "foreground": "#dce6f5",
+    "foreground-alt": "#a9b6cf",
+    "dim": "#66748f",
+    "separator": "#3b4261",
+    "blue": "#8ab4f8",
+    "sky": "#7dcfff",
+    "pink": "#f4a3bd",
+    "rose": "#ef7f96",
+    "orange": "#ff9e64",
+    "amber": "#e0af68",
+    "green": "#9ece6a",
+    "teal": "#73daca",
+    "violet": "#bb9af7",
+    "magenta": "#c3a6f2",
+    "red": "#f7768e",
+    "cyan": "#7dcfff",
+    "lavender": "#b4befe",
+}
+
+ROLE_HUES = {
+    "pink": 330,
+    "red": 0,
+    "orange": 25,
+    "yellow": 50,
+    "green": 145,
+    "cyan": 185,
+    "blue": 220,
+    "magenta": 285,
+}
+
+ROLE_LIGHT = {
+    "pink": 0.76,
+    "red": 0.70,
+    "orange": 0.72,
+    "yellow": 0.78,
+    "green": 0.72,
+    "cyan": 0.78,
+    "blue": 0.72,
+    "magenta": 0.75,
+}
+
+
+def log(message):
+    try:
+        with open(LOG, "a", encoding="utf-8") as fh:
+            fh.write(time.strftime("%Y-%m-%d %H:%M:%S ") + message + "\n")
+    except OSError:
+        pass
+
+
+def run(args, timeout=3):
+    try:
+        return subprocess.run(args, capture_output=True, text=True,
+                              timeout=timeout, check=False).stdout.strip()
+    except Exception:
+        return ""
+
+
+def xfconf(prop):
+    return run(["xfconf-query", "-c", "xfce4-desktop", "-p", prop, "-v"])
+
+
+def current_desktop():
+    out = run(["xprop", "-root", "_NET_CURRENT_DESKTOP"])
+    try:
+        return int(out.split("=")[-1].strip())
+    except Exception:
+        return 0
+
+
+def wallpaper_path():
+    desk = current_desktop()
+    prefix = f"/backdrop/screen0/monitor{MONITOR}/"
+    candidates = [
+        f"{prefix}workspace{desk}/last-image",
+        f"{prefix}workspace0/last-image",
+    ]
+    for prop in candidates:
+        value = xfconf(prop)
+        if value and os.path.isfile(value):
+            return value
+    listing = run(["xfconf-query", "-c", "xfce4-desktop", "-l"])
+    for line in listing.splitlines():
+        if line.startswith(prefix) and line.endswith("last-image"):
+            value = xfconf(line)
+            if value and os.path.isfile(value):
+                return value
+    return ""
+
+
+def signature(path):
+    if not path or not os.path.isfile(path):
+        return ""
+    st = os.stat(path)
+    return f"{path}|{st.st_mtime_ns}|{st.st_size}"
+
+
+def hex_rgb(value):
+    value = value.lstrip("#")
+    return tuple(int(value[i:i + 2], 16) for i in (0, 2, 4))
+
+
+def rgb_hex(rgb):
+    return "#%02x%02x%02x" % tuple(max(0, min(255, int(round(v)))) for v in rgb)
+
+
+def rgb_hls(rgb):
+    return colorsys.rgb_to_hls(*(v / 255.0 for v in rgb))
+
+
+def hls_hex(h, l, s):
+    r, g, b = colorsys.hls_to_rgb(h % 1.0, max(0.0, min(1.0, l)),
+                                  max(0.0, min(1.0, s)))
+    return rgb_hex((r * 255, g * 255, b * 255))
+
+
+def relative_luminance(rgb):
+    def channel(v):
+        v /= 255.0
+        return v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4
+    r, g, b = (channel(v) for v in rgb)
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
+def contrast(a, b):
+    la = relative_luminance(a)
+    lb = relative_luminance(b)
+    if la < lb:
+        la, lb = lb, la
+    return (la + 0.05) / (lb + 0.05)
+
+
+def hue_distance(a, b):
+    d = abs(a - b) % 360
+    return min(d, 360 - d)
+
+
+def extract(path):
+    image = Image.open(path).convert("RGB")
+    image.thumbnail((240, 240), Image.Resampling.NEAREST)
+    quant = image.quantize(colors=64, method=Image.MEDIANCUT)
+    palette = quant.getpalette() or []
+    counts = quant.getcolors() or []
+    total = sum(count for count, _ in counts) or 1
+    samples = []
+    for count, index in counts:
+        if index * 3 + 2 >= len(palette):
+            continue
+        rgb = tuple(palette[index * 3:index * 3 + 3])
+        h, l, s = rgb_hls(rgb)
+        samples.append((count, rgb, h, l, s))
+    if not samples:
+        raise ValueError("no colors")
+
+    # Background: a dark, tinted version of the most common dark cluster.
+    darks = sorted((x for x in samples if x[3] < 0.28),
+                   key=lambda x: x[0], reverse=True)
+    if not darks:
+        darks = sorted(samples, key=lambda x: x[3])[:4]
+    dark_h = sum(x[2] * x[0] for x in darks[:4]) / sum(x[0] for x in darks[:4])
+    dark_s = max(0.16, min(0.45, darks[0][4] * 1.1))
+    bg_l = 0.075
+    bg_rgb = hex_rgb(hls_hex(dark_h, bg_l, dark_s))
+
+    fg_h = dark_h
+    fg_rgb = hex_rgb(hls_hex(fg_h, 0.91, 0.10))
+    dim_rgb = hex_rgb(hls_hex(dark_h, 0.47, 0.24))
+    sep_rgb = hex_rgb(hls_hex(dark_h, 0.27, 0.32))
+
+    # Accents: vivid colors present in the image.
+    vivid = []
+    for count, rgb, h, l, s in samples:
+        if s < 0.15 or l < 0.18 or l > 0.88:
+            continue
+        if count < total * 0.0002:
+            continue
+        vivid.append((count, h, l, s, rgb))
+    vivid.sort(key=lambda x: x[0], reverse=True)
+
+    picked = []
+    for item in vivid:
+        if all(hue_distance(item[1] * 360, p[1] * 360) > 18 for p in picked):
+            picked.append(item)
+        if len(picked) >= 12:
+            break
+
+    monochrome = len(picked) < 3
+    base_hue = picked[0][1] if picked else dark_h
+
+    roles = {}
+    role_order = ["pink", "red", "orange", "yellow", "green", "cyan",
+                  "blue", "magenta"]
+    used = set()
+    for role in role_order:
+        target = ROLE_HUES[role]
+        choice = None
+        if not monochrome:
+            candidates = sorted(
+                (p for p in picked if p[0] not in used),
+                key=lambda p: hue_distance(p[1] * 360, target))
+            if candidates and hue_distance(candidates[0][1] * 360, target) <= 30:
+                choice = candidates[0]
+                used.add(choice[0])
+        if choice is not None:
+            hue = choice[1]
+            sat = max(0.45, min(0.85, choice[3] * 0.95))
+            light = ROLE_LIGHT[role]
+        else:
+            hue = (target / 360.0) if not monochrome else base_hue
+            sat = 0.22 if monochrome else 0.58
+            light = ROLE_LIGHT[role]
+        # Keep sibling roles visually distinct even if the image is dominated
+        # by one hue (e.g. a mostly blue sky).
+        if not monochrome:
+            for prev in roles.values():
+                ph, _pl, _ps = rgb_hls(hex_rgb(prev))
+                if hue_distance(hue * 360.0, ph * 360.0) < 17:
+                    hue = target / 360.0
+                    break
+        rgb = tuple(int(v) for v in hex_rgb(hls_hex(hue, light, sat)))
+        # Keep accent text readable on the derived background.
+        for _ in range(21):
+            if contrast(rgb, bg_rgb) >= 4.1:
+                break
+            light = min(0.90, light + 0.02)
+            rgb = tuple(int(v) for v in hex_rgb(hls_hex(hue, light, sat)))
+        roles[role] = rgb_hex(rgb)
+
+    # Fill the secondary named palette roles.
+    colors = {
+        "background": rgb_hex(bg_rgb),
+        "background-alt": hls_hex(dark_h, bg_l + 0.025, dark_s),
+        "surface": hls_hex(dark_h, bg_l + 0.055, dark_s),
+        "surface-hi": hls_hex(dark_h, bg_l + 0.095, dark_s),
+        "foreground": rgb_hex(fg_rgb),
+        "foreground-alt": hls_hex(fg_h, 0.72, 0.14),
+        "dim": rgb_hex(dim_rgb),
+        "separator": rgb_hex(sep_rgb),
+        "blue": roles["blue"],
+        "sky": roles["cyan"],
+        "pink": roles["pink"],
+        "rose": roles["red"],
+        "orange": roles["orange"],
+        "amber": roles["yellow"],
+        "green": roles["green"],
+        "teal": roles["cyan"],
+        "violet": roles["magenta"],
+        "magenta": roles["magenta"],
+        "red": roles["red"],
+        "cyan": roles["cyan"],
+        "lavender": roles["pink"],
+    }
+    if monochrome:
+        # A grayscale wallpaper should produce a restrained, tinted bar.
+        colors["pink"] = hls_hex(base_hue, 0.78, 0.20)
+        colors["green"] = colors["pink"]
+        colors["orange"] = colors["pink"]
+        colors["yellow"] = hls_hex(base_hue, 0.84, 0.14)
+        colors["blue"] = hls_hex(base_hue, 0.72, 0.22)
+        colors["cyan"] = colors["blue"]
+        colors["magenta"] = colors["pink"]
+        colors["red"] = colors["pink"]
+        colors["rose"] = colors["pink"]
+        colors["teal"] = colors["blue"]
+        colors["violet"] = colors["pink"]
+        colors["lavender"] = colors["pink"]
+
+    red_rgb = hex_rgb(colors["red"])
+    green_rgb = hex_rgb(colors["green"])
+    yellow_rgb = hex_rgb(colors["amber"])
+    blue_rgb = hex_rgb(colors["blue"])
+    magenta_rgb = hex_rgb(colors["magenta"])
+    cyan_rgb = hex_rgb(colors["cyan"])
+    fg_rgb = hex_rgb(colors["foreground"])
+
+    def brighter(rgb, add=0.07):
+        h, l, s = rgb_hls(rgb)
+        return hls_hex(h, min(0.92, l + add), s)
+
+    ansi = [
+        colors["background"], colors["red"], colors["green"],
+        colors["amber"], colors["blue"], colors["magenta"],
+        colors["cyan"], colors["foreground"],
+        colors["dim"], colors["rose"], brighter(green_rgb),
+        brighter(yellow_rgb), brighter(blue_rgb), colors["pink"],
+        brighter(cyan_rgb), "#ffffff",
+    ]
+
+    return colors, ansi
+
+
+def fallback():
+    colors = dict(FALLBACK)
+    ansi = [
+        colors["background"], colors["red"], colors["green"],
+        colors["amber"], colors["blue"], colors["magenta"],
+        colors["cyan"], colors["foreground"], colors["dim"],
+        colors["rose"], "#a8e6cf", "#ffe0a3", "#a9c7ff",
+        colors["pink"], "#b5e8f5", "#ffffff",
+    ]
+    return colors, ansi
+
+
+def write_atomic(path, content):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(content)
+    os.replace(tmp, path)
+
+
+def write_palette(colors, ansi):
+    os.makedirs(CONF, exist_ok=True)
+    ini = ["[colors]"]
+    for key in ("background", "background-alt", "surface", "surface-hi",
+                "foreground", "foreground-alt", "dim", "separator",
+                "blue", "sky", "pink", "rose", "orange", "amber", "green",
+                "teal", "violet", "magenta", "red", "cyan", "lavender"):
+        ini.append(f"{key} = {colors[key]}")
+    ini.append("")
+    write_atomic(COLORS_INI, "\n".join(ini))
+
+    sh = ["# Generated by polybar-wallpaper-theme"]
+    mapping = {
+        "C_BG": "background", "C_BG_ALT": "background-alt",
+        "C_SURFACE": "surface", "C_SURFACE_HI": "surface-hi",
+        "C_FG": "foreground", "C_FG_ALT": "foreground-alt",
+        "C_DIM": "dim", "C_SEP": "separator", "C_BLUE": "blue",
+        "C_SKY": "sky", "C_PINK": "pink", "C_ROSE": "rose",
+        "C_ORANGE": "orange", "C_YELLOW": "amber", "C_GREEN": "green",
+        "C_TEAL": "teal", "C_VIOLET": "violet", "C_MAGENTA": "magenta",
+        "C_RED": "red", "C_CYAN": "cyan", "C_LAVENDER": "lavender",
+    }
+    for var, key in mapping.items():
+        sh.append(f"{var}='{colors[key]}'")
+    sh.append("")
+    write_atomic(COLORS_SH, "\n".join(sh))
+
+    payload = {
+        "background": colors["background"],
+        "foreground": colors["foreground"],
+        "separator": colors["separator"],
+        "roles": colors,
+        "ansi": ansi,
+    }
+    write_atomic(COLORS_JSON, json.dumps(payload, indent=2) + "\n")
+
+
+def restart_tui():
+    pid = 0
+    try:
+        with open(TUI_LOCK, "r", encoding="utf-8") as fh:
+            pid = int(fh.read().strip())
+    except Exception:
+        pass
+    if pid:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        for _ in range(20):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+    try:
+        subprocess.Popen([TUI_BIN, "--daemon"], start_new_session=True,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
+
+
+def apply_theme(path, restart=True):
+    try:
+        colors, ansi = extract(path)
+        source = "image"
+    except Exception as exc:
+        log(f"palette failed for {path}: {exc}")
+        colors, ansi = fallback()
+        source = "fallback"
+    write_palette(colors, ansi)
+    log(f"palette from {source}: {os.path.basename(path)} "
+        f"bg={colors['background']} pink={colors['pink']} "
+        f"orange={colors['orange']} blue={colors['blue']}")
+    if restart:
+        run(["polybar-msg", "cmd", "restart"])
+        restart_tui()
+
+
+def read_state():
+    try:
+        with open(STATE, "r", encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception:
+        return {}
+
+
+def write_state(sig, path):
+    try:
+        os.makedirs(os.path.dirname(STATE), exist_ok=True)
+        write_atomic(STATE, json.dumps({"signature": sig, "path": path}) + "\n")
+    except Exception:
+        pass
+
+
+def once(image=None):
+    path = image or wallpaper_path()
+    if not path:
+        log("no wallpaper path; keeping existing palette")
+        return
+    apply_theme(path, restart=False)
+    if image is None:
+        write_state(signature(path), path)
+
+
+def daemon():
+    os.makedirs(os.path.dirname(LOCK), exist_ok=True)
+    lock_fd = open(LOCK, "a+")
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        lock_fd.close()
+        return
+    lock_fd.seek(0)
+    lock_fd.truncate()
+    lock_fd.write(str(os.getpid()))
+    lock_fd.flush()
+
+    log("wallpaper theme watcher started")
+    state = read_state()
+    path = wallpaper_path()
+    sig = signature(path)
+    if not (state.get("signature") == sig and os.path.isfile(COLORS_INI)
+            and os.path.isfile(COLORS_JSON)):
+        if path:
+            apply_theme(path, restart=True)
+            write_state(sig, path)
+            state = read_state()
+    else:
+        log("palette already current")
+
+    while True:
+        try:
+            path = wallpaper_path()
+            sig = signature(path)
+            if path and sig and sig != state.get("signature"):
+                log(f"wallpaper changed: {path}")
+                apply_theme(path, restart=True)
+                write_state(sig, path)
+                state = read_state()
+        except Exception as exc:
+            log(f"watcher error: {exc}")
+        time.sleep(2)
+
+
+if __name__ == "__main__":
+    if "--once" in sys.argv:
+        image = None
+        if "--image" in sys.argv:
+            try:
+                image = os.path.abspath(sys.argv[sys.argv.index("--image") + 1])
+            except Exception:
+                image = None
+        once(image=image)
+    else:
+        daemon()

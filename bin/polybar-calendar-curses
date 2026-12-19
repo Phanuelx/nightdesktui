@@ -1,0 +1,266 @@
+#!/usr/bin/env python3
+"""Curses clock + calendar hosted inside the Polybar TUI panel."""
+import calendar
+import curses
+import datetime
+import locale
+import os
+import subprocess
+import time
+
+os.environ.setdefault("ESCDELAY", "50")
+
+PAIR_WHITE = 1
+PAIR_PINK = 2
+PAIR_GREEN = 3
+PAIR_BLUE = 4
+PAIR_DIM = 5
+PAIR_SEL = 6
+PAIR_CYAN = 7
+PAIR_BG = 8
+
+DIGITS = {
+    "0": ["███", "█ █", "█ █", "█ █", "███"],
+    "1": ["  █", "  █", "  █", "  █", "  █"],
+    "2": ["███", "  █", "███", "█  ", "███"],
+    "3": ["███", "  █", "███", "  █", "███"],
+    "4": ["█ █", "█ █", "███", "  █", "  █"],
+    "5": ["███", "█  ", "███", "  █", "███"],
+    "6": ["███", "█  ", "███", "█ █", "███"],
+    "7": ["███", "  █", "  █", "  █", "  █"],
+    "8": ["███", "█ █", "███", "█ █", "███"],
+    "9": ["███", "█ █", "███", "  █", "███"],
+    ":": ["   ", " █ ", "   ", " █ ", "   "],
+}
+
+
+def init_colors():
+    curses.start_color()
+    try:
+        curses.use_default_colors()
+    except curses.error:
+        pass
+    curses.init_pair(PAIR_BG, curses.COLOR_BLACK, curses.COLOR_BLACK)
+    if curses.COLORS >= 16:
+        curses.init_pair(PAIR_WHITE, 15, 0)
+        curses.init_pair(PAIR_PINK, 13, 0)
+        curses.init_pair(PAIR_GREEN, 2, 0)
+        curses.init_pair(PAIR_BLUE, 12, 0)
+        curses.init_pair(PAIR_DIM, 8, 0)
+        curses.init_pair(PAIR_SEL, 0, 13)
+        curses.init_pair(PAIR_CYAN, 6, 0)
+    else:
+        curses.init_pair(PAIR_WHITE, curses.COLOR_WHITE, curses.COLOR_BLACK)
+        curses.init_pair(PAIR_PINK, curses.COLOR_MAGENTA, curses.COLOR_BLACK)
+        curses.init_pair(PAIR_GREEN, curses.COLOR_GREEN, curses.COLOR_BLACK)
+        curses.init_pair(PAIR_BLUE, curses.COLOR_BLUE, curses.COLOR_BLACK)
+        curses.init_pair(PAIR_DIM, curses.COLOR_WHITE, curses.COLOR_BLACK)
+        curses.init_pair(PAIR_SEL, curses.COLOR_BLACK, curses.COLOR_MAGENTA)
+        curses.init_pair(PAIR_CYAN, curses.COLOR_CYAN, curses.COLOR_BLACK)
+
+
+def cp(pair, extra=0):
+    return curses.color_pair(pair) | extra
+
+
+def put(scr, y, x, text, attr=0, limit=None):
+    try:
+        h, w = scr.getmaxyx()
+        if y < 0 or y >= h or x < 0 or x >= w:
+            return
+        if limit is not None:
+            text = text[:max(0, limit)]
+        scr.addnstr(y, x, text, max(0, w - x), attr)
+    except curses.error:
+        pass
+
+
+def center(scr, y, text, attr=0):
+    _h, w = scr.getmaxyx()
+    put(scr, y, max(0, (w - len(text)) // 2), text, attr)
+
+
+def system_timezone_name():
+    try:
+        return subprocess.run(
+            ["timedatectl", "show", "-p", "Timezone", "--value"],
+            capture_output=True, text=True, timeout=1.5).stdout.strip()
+    except Exception:
+        return ""
+
+
+TZ_NAME = system_timezone_name()
+
+
+def timezone_label():
+    now = datetime.datetime.now().astimezone()
+    offset = now.strftime("%z")
+    if offset:
+        offset = offset[:3] + ":" + offset[3:]
+    if TZ_NAME:
+        return f"{TZ_NAME} {offset}".strip()
+    zone = now.tzname() or ""
+    if zone.startswith(("+", "-")):
+        return offset
+    return f"{zone} {offset}".strip()
+
+
+def timedate_info():
+    try:
+        out = subprocess.run(
+            ["timedatectl", "show", "-p", "Timezone", "-p", "NTPSynchronized",
+             "-p", "NTP", "-p", "LocalRTC"],
+            capture_output=True, text=True, timeout=1.5,
+        ).stdout
+        data = {}
+        for line in out.splitlines():
+            if "=" in line:
+                key, value = line.split("=", 1)
+                data[key] = value
+        return data
+    except Exception:
+        return {}
+
+
+class CalendarPanel:
+    def __init__(self):
+        today = datetime.date.today()
+        self.year = today.year
+        self.month = today.month
+        self.today = today
+
+    def draw_clock(self, scr, now):
+        text = now.strftime("%H:%M")
+        width = len(text) * 4 - 1
+        x0 = max(0, (scr.getmaxyx()[1] - width) // 2)
+        for row in range(5):
+            line = " ".join(DIGITS[ch][row] for ch in text)
+            put(scr, 2 + row, x0, line, cp(PAIR_PINK, curses.A_BOLD))
+        center(scr, 7, now.strftime("%A, %d %B %Y  ·  %H:%M:%S"),
+               cp(PAIR_WHITE))
+
+    def draw_calendar(self, scr):
+        first_weekday = 6  # Sunday
+        weeks = calendar.Calendar(first_weekday).monthdayscalendar(
+            self.year, self.month)
+        while len(weeks) < 6:
+            weeks.append([0] * 7)
+
+        month_name = calendar.month_name[self.month]
+        center(scr, 9, f"‹  {month_name} {self.year}  ›",
+               cp(PAIR_PINK, curses.A_BOLD))
+        header = "".join(f" {name}" for name in
+                         ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"])
+        x0 = max(0, (scr.getmaxyx()[1] - len(header)) // 2)
+        put(scr, 10, x0, header, cp(PAIR_BLUE, curses.A_BOLD))
+
+        for row, week in enumerate(weeks[:6]):
+            line = "".join("   " if day == 0 else f" {day:2d}" for day in week)
+            y = 11 + row
+            put(scr, y, x0, line, cp(PAIR_WHITE))
+            if self.year == self.today.year and self.month == self.today.month:
+                for col, day in enumerate(week):
+                    if day == self.today.day:
+                        put(scr, y, x0 + col * 3, f" {day:2d}",
+                            cp(PAIR_SEL, curses.A_BOLD))
+
+    def draw_settings(self, scr):
+        h, w = scr.getmaxyx()
+        scr.erase()
+        info = timedate_info()
+        now = datetime.datetime.now().astimezone()
+        tz = info.get("Timezone") or timezone_label()
+        ntp_sync = info.get("NTPSynchronized", "?")
+        ntp_service = info.get("NTP", "?")
+        rtc_local = info.get("LocalRTC", "?")
+        box_w = min(w - 4, 56)
+        x0 = max(2, (w - box_w) // 2)
+        y0 = max(2, (h - 12) // 2)
+        title = "─ Time settings "
+        top = "┌" + title + "─" * max(0, box_w - 2 - len(title)) + "┐"
+
+        def row(label, value):
+            text = f"{label:<12}: {value}"
+            return "│ " + text[:box_w - 4].ljust(box_w - 4) + " │"
+
+        lines = [
+            top,
+            row("Time zone", tz),
+            row("NTP sync", ntp_sync),
+            row("NTP service", ntp_service),
+            row("RTC local", rtc_local),
+            "│ " + " " * (box_w - 4) + " │",
+            row("Local time", now.strftime("%Y-%m-%d %H:%M:%S %Z")),
+            "│ " + " " * (box_w - 4) + " │",
+            "│ " + "Change with timedatectl in a terminal.".ljust(box_w - 4)[:box_w - 4] + " │",
+            "└" + "─" * (box_w - 2) + "┘",
+        ]
+        for i, line in enumerate(lines):
+            put(scr, y0 + i, x0, line,
+                cp(PAIR_PINK if i in (0, len(lines) - 1) else PAIR_WHITE))
+        put(scr, y0 + len(lines) + 1, x0,
+            "Press any key to return", cp(PAIR_DIM))
+        scr.refresh()
+        scr.timeout(-1)
+        try:
+            scr.getch()
+        finally:
+            scr.timeout(200)
+
+    def run(self, scr):
+        init_colors()
+        scr.bkgd(" ", cp(PAIR_BG))
+        curses.curs_set(0)
+        scr.keypad(True)
+        scr.timeout(200)
+        while True:
+            now = datetime.datetime.now()
+            h, w = scr.getmaxyx()
+            scr.erase()
+            if h < 18 or w < 44:
+                put(scr, 1, 2, "Terminal too small", cp(PAIR_PINK, curses.A_BOLD))
+                scr.refresh()
+            else:
+                put(scr, 0, 1, " Date & Time", cp(PAIR_PINK, curses.A_BOLD))
+                tz = timezone_label()
+                put(scr, 0, max(1, w - len(tz) - 1), tz, cp(PAIR_DIM))
+                self.draw_clock(scr, now)
+                self.draw_calendar(scr)
+                put(scr, h - 3, 0, "─" * w, cp(PAIR_DIM))
+                hint = " ←/→ month   ↑/↓ year   Home today   s settings   q close "
+                put(scr, h - 2, 1, hint, cp(PAIR_DIM))
+                scr.refresh()
+
+            ch = scr.getch()
+            if ch == -1:
+                continue
+            if ch == 27 or ch in (ord("q"), ord("Q")):
+                return
+            if ch in (ord("s"), ord("S")):
+                self.draw_settings(scr)
+                continue
+            if ch == curses.KEY_LEFT:
+                self.month -= 1
+                if self.month < 1:
+                    self.month = 12
+                    self.year -= 1
+            elif ch == curses.KEY_RIGHT:
+                self.month += 1
+                if self.month > 12:
+                    self.month = 1
+                    self.year += 1
+            elif ch == curses.KEY_UP:
+                self.year -= 1
+            elif ch == curses.KEY_DOWN:
+                self.year += 1
+            elif ch == curses.KEY_HOME:
+                self.year = self.today.year
+                self.month = self.today.month
+
+
+if __name__ == "__main__":
+    locale.setlocale(locale.LC_ALL, "")
+    try:
+        curses.wrapper(lambda scr: CalendarPanel().run(scr))
+    except KeyboardInterrupt:
+        pass
