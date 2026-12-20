@@ -534,6 +534,40 @@ class FileManager:
         verb = "Copied" if op == "copy" else "Cut"
         self.set_msg(f"{verb} {len(targets)} item(s). Press v to paste", "sky")
 
+    def copy_to_clipboard(self, text):
+        commands = []
+        if os.environ.get("WAYLAND_DISPLAY"):
+            commands.append(["wl-copy"])
+        commands.extend([
+            ["xclip", "-selection", "clipboard"],
+            ["xsel", "--clipboard", "--input"],
+            ["wl-copy"],
+        ])
+        seen = set()
+        for cmd in commands:
+            if cmd[0] in seen or not shutil.which(cmd[0]):
+                continue
+            seen.add(cmd[0])
+            try:
+                subprocess.run(cmd, input=text, text=True, timeout=5,
+                               stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, check=True)
+                return True
+            except Exception:
+                continue
+        return False
+
+    def copy_paths(self, paths=None):
+        targets = list(paths) if paths is not None else self.targets()
+        if not targets:
+            self.set_msg("Select an item first", "dim")
+            return
+        if self.copy_to_clipboard("\n".join(targets)):
+            label = "path" if len(targets) == 1 else "paths"
+            self.set_msg(f"Copied {len(targets)} {label} to clipboard", "green")
+        else:
+            self.set_msg("No clipboard tool found (install xclip or wl-clipboard)", "red")
+
     def paste_clipboard(self):
         cb = self.clipboard
         if not cb or not cb.get("paths"):
@@ -787,6 +821,7 @@ class FileManager:
                 ("F7", "new folder"),
                 ("F8 / Delete", "move to Trash (asks first)"),
                 ("c / x / v", "copy / cut / paste"),
+                ("y", "copy path to clipboard"),
                 ("b", "bookmark / unbookmark current folder"),
                 ("/", "filter current folder (Esc clears)"),
                 (".", "show / hide dotfiles"),
@@ -848,6 +883,7 @@ class FileManager:
             else:
                 items.append(("Select", lambda e=entry: self.toggle_multi(e)))
             items.append(("Rename", self.rename_entry))
+            items.append(("Copy path", self.copy_paths))
             items.append(("Move to Trash", self.trash_targets))
         else:
             items.append(("New folder", self.new_folder))
@@ -1572,6 +1608,9 @@ class FileManager:
                     self.reload_places()
                 elif ch == ord("?"):
                     self.show_help()
+                elif ch == ord("y"):
+                    if self.places:
+                        self.copy_paths([self.places[self.place_idx]["path"]])
                 elif ch == ord("b"):
                     self.toggle_bookmark()
                 elif ch == ord("d"):
@@ -1633,6 +1672,8 @@ class FileManager:
                 self.clipboard_set("cut")
             elif ch == ord("v"):
                 self.paste_clipboard()
+            elif ch == ord("y"):
+                self.copy_paths()
             elif ch == ord("b"):
                 self.toggle_bookmark()
             elif ch == ord("d"):

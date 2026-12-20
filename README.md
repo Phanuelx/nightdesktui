@@ -45,6 +45,7 @@ same host.
   - `nvidia-smi` for GPU stats
   - `nmcli` for the Wi-Fi name in the dashboard
   - `gio` for moving files to trash
+  - `xclip`, `xsel` or `wl-clipboard` for copying paths to the clipboard
   - `ncdu` for the disk analyzer action
   - `ptyxis` for Terminal and ncdu actions
   - `xdg-open` for opening files
@@ -161,6 +162,7 @@ POLYBAR_THEME_MONITOR=HDMI-0 ~/.local/bin/polybar-wallpaper-theme --once
 | `F7` | new folder |
 | `F8` or `Delete` | move to trash after confirmation |
 | `c` / `x` / `v` | copy / cut / paste |
+| `y` | copy path of selected items to clipboard |
 | `b` | bookmark or unbookmark current folder |
 | `s` | cycle sort order |
 | `d` | open ncdu in current folder |
