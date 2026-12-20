@@ -205,19 +205,20 @@ class CalendarPanel:
         try:
             scr.getch()
         finally:
-            scr.timeout(200)
+            scr.timeout(-1)
 
     def run(self, scr):
         init_colors()
         scr.bkgd(" ", cp(PAIR_BG))
         curses.curs_set(0)
         scr.keypad(True)
-        scr.timeout(200)
         while True:
+            self.today = datetime.date.today()
             now = datetime.datetime.now()
             h, w = scr.getmaxyx()
             scr.erase()
-            if h < 18 or w < 44:
+            undersized = h < 21 or w < 44
+            if undersized:
                 put(scr, 1, 2, "Terminal too small", cp(PAIR_PINK, curses.A_BOLD))
                 scr.refresh()
             else:
@@ -227,15 +228,19 @@ class CalendarPanel:
                 self.draw_clock(scr, now)
                 self.draw_calendar(scr)
                 put(scr, h - 3, 0, "─" * w, cp(PAIR_DIM))
-                hint = " ←/→ month   ↑/↓ year   Home today   s settings   q close "
+                hint = " ←/→ month  ↑/↓ year  Home  s set  q quit"
                 put(scr, h - 2, 1, hint, cp(PAIR_DIM))
                 scr.refresh()
 
+            current = datetime.datetime.now()
+            scr.timeout(max(1, 1000 - current.microsecond // 1000))
             ch = scr.getch()
             if ch == -1:
                 continue
             if ch == 27 or ch in (ord("q"), ord("Q")):
                 return
+            if undersized:
+                continue
             if ch in (ord("s"), ord("S")):
                 self.draw_settings(scr)
                 continue

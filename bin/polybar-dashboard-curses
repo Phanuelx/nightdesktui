@@ -5,7 +5,7 @@ import datetime
 import getpass
 import json
 import os
-import shlex
+import shutil
 import socket
 import struct
 import subprocess
@@ -106,6 +106,7 @@ class Dashboard:
         self.actions = ACTIONS
         self.focus = "storage"
         self.idx = {"storage": 0, "places": 0, "actions": 0}
+        self.place_row_scroll = 0
         self.mounts = tt.disk_mounts()
         self.gpus = []
         self.cpu = 0.0
@@ -185,6 +186,9 @@ class Dashboard:
 
     def refresh_gpu(self):
         self.last_gpu = time.monotonic()
+        if not shutil.which("nvidia-smi"):
+            self.gpus = []
+            return
         try:
             res = subprocess.run(
                 ["nvidia-smi",
@@ -231,16 +235,17 @@ class Dashboard:
         self.iface, self.ip = tt.local_ipv4()
         self.gateway = self._gateway()
         ssid = ""
-        try:
-            res = subprocess.run(
-                ["nmcli", "-t", "-f", "active,ssid", "dev", "wifi"],
-                capture_output=True, text=True, timeout=1.0, check=False)
-            for line in res.stdout.splitlines():
-                if line.startswith("yes:"):
-                    ssid = line.split(":", 1)[1]
-                    break
-        except Exception:
-            pass
+        if shutil.which("nmcli"):
+            try:
+                res = subprocess.run(
+                    ["nmcli", "-t", "-f", "active,ssid", "dev", "wifi"],
+                    capture_output=True, text=True, timeout=1.0, check=False)
+                for line in res.stdout.splitlines():
+                    if line.startswith("yes:"):
+                        ssid = line.split(":", 1)[1]
+                        break
+            except Exception:
+                pass
         self.ssid = ssid
 
     # drawing helpers
@@ -303,6 +308,9 @@ class Dashboard:
 
         # left column: storage
         mounts = self.mounts[:4]
+        mount_label = f"{len(mounts)} mount{'s' if len(mounts) != 1 else ''}"
+        if len(self.mounts) > len(mounts):
+            mount_label += f" (+{len(self.mounts) - len(mounts)})"
         if not mounts:
             storage_h = 5
         else:
@@ -310,7 +318,7 @@ class Dashboard:
         storage_h = min(storage_h, max(5, main_h - 12))
         inner = tt.draw_card(scr, t, main_y, x_l, storage_h, left_w,
                              "STORAGE", accent="green", focused=self.focus == "storage",
-                             title_right=f"{len(self.mounts)} mount{'s' if len(self.mounts) != 1 else ''}")
+                             title_right=mount_label)
         self.hits["cards"]["storage"] = (main_y, x_l, storage_h, left_w)
         if inner:
             ix, iy, iw, ih = inner
@@ -353,6 +361,15 @@ class Dashboard:
         places_h = min(2 + rows_needed, max(4, remaining - 1 - 8))
         places_h = max(4, places_h)
         py = main_y + storage_h + gap
+        places_inner_h = max(1, places_h - 2)
+        cur_row = self.idx["places"] // cols if n_places else 0
+        max_scroll = max(0, rows_needed - places_inner_h)
+        if self.focus == "places":
+            if cur_row < self.place_row_scroll:
+                self.place_row_scroll = cur_row
+            elif cur_row >= self.place_row_scroll + places_inner_h:
+                self.place_row_scroll = cur_row - places_inner_h + 1
+        self.place_row_scroll = max(0, min(self.place_row_scroll, max_scroll))
         title = "PLACES & BOOKMARKS" if any(p["bookmark"] for p in self.places) else "PLACES"
         inner = tt.draw_card(scr, t, py, x_l, places_h, left_w, title,
                              accent="blue", focused=self.focus == "places")
@@ -363,10 +380,10 @@ class Dashboard:
             for pi, place in enumerate(self.places):
                 pr = pi // cols
                 pc = pi % cols
-                if pr >= ih:
-                    break
+                if pr < self.place_row_scroll or pr >= self.place_row_scroll + ih:
+                    continue
                 cxp = ix + pc * (col_w + 1)
-                ry = iy + pr
+                ry = iy + (pr - self.place_row_scroll)
                 sel = self.focus == "places" and self.idx["places"] == pi
                 bg = "surface-hi" if sel else "surface"
                 if sel:
@@ -522,8 +539,8 @@ class Dashboard:
                 self.hits["actions"].append((ry, ry, ix, ix + iw, ai))
 
         # footer
-        hints = ("Tab section · ↑↓/jk select · Enter/click open · "
-                 "F files · A apps · W wifi · C calendar · T terminal · R refresh · Q close")
+        hints = ("Tab section · ↑↓ select · Enter open · F files · A apps · "
+                 "W wifi · C calendar · T term · Q close")
         tt.put(scr, h - 2, 1, tt.fit(hints, w - 2), t.attr("dim"))
         if self.message:
             msg = self.message
@@ -543,7 +560,7 @@ class Dashboard:
             return
         self.message = "Panel host is not responding. Launch Files from the bar."
         try:
-            subprocess.Popen(["ptyxis", "-x", f"{shlex.quote(FILES_BIN)} {shlex.quote(path)}"],
+            subprocess.Popen(["ptyxis", "--", FILES_BIN, path],
                              start_new_session=True, stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL)
             self.running = False
@@ -576,8 +593,8 @@ class Dashboard:
             self.running = False
         elif code == "ncdu":
             try:
-                cmd = f"ncdu {shlex.quote(HOME)}"
-                subprocess.Popen(["ptyxis", "-x", cmd], start_new_session=True,
+                subprocess.Popen(["ptyxis", "--", "ncdu", HOME],
+                                 start_new_session=True,
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             except Exception as exc:
                 self.message = f"Could not start ncdu: {exc}"
@@ -697,6 +714,10 @@ class Dashboard:
                 self.refresh_disk()
                 last_disk = now
             self.draw(scr)
+            next_due = min(last_gen + 1.0, self.last_gpu + 3.0,
+                           self.last_net + 12.0, last_disk + 5.0)
+            delay = max(0.05, next_due - time.monotonic())
+            scr.timeout(max(50, int(delay * 1000)))
             try:
                 ch = scr.getch()
             except KeyboardInterrupt:
@@ -722,9 +743,9 @@ class Dashboard:
                 self.refresh_disk()
                 self.places = self.load_places()
                 self.message = "Refreshed storage, system and network stats."
-            elif 49 <= ch <= 57:  # 1..9 mounts
+            elif 49 <= ch <= 57:  # 1..4 visible mounts
                 mi = ch - 49
-                if mi < len(self.mounts):
+                if mi < min(len(self.mounts), 4):
                     self.focus = "storage"
                     self.idx["storage"] = mi
                     self.activate_storage()

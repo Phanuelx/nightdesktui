@@ -140,13 +140,14 @@ def launch_app(app):
     try:
         args = shlex.split(cmd)
     except ValueError:
-        return
+        return "invalid command"
     if not args:
-        return
+        return "empty command"
     if app["terminal"]:
         args = ["ptyxis", "--"] + args
     try:
         subprocess.Popen(args, start_new_session=True,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    except Exception:
-        pass
+    except Exception as exc:
+        return str(exc)
+    return None

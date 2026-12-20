@@ -28,7 +28,7 @@ FALLBACK = {
     "ansi": [
         "#0d1319", "#dd9488", "#97d8cc", "#e7dda6",
         "#96afd9", "#cba3dc", "#a6e2e7", "#e6e8ea",
-        "#5b7995", "#dd9488", "#b1e2d9", "#efe8c2",
+        "#7c94ab", "#dd9488", "#b1e2d9", "#efe8c2",
         "#b0c3e2", "#dda6d1", "#c2ebef", "#ffffff",
     ],
 }
@@ -471,12 +471,18 @@ def acquire_lock():
     return lock_fd
 
 
-def run(initial_kind, daemon_mode):
+def run(initial_kind, daemon_mode, initial_extra=None):
     lock_fd = acquire_lock()
     if lock_fd is None:
         if not daemon_mode:
             for _ in range(10):
-                if send_command(f"toggle {initial_kind}"):
+                if initial_extra is not None:
+                    payload = json.dumps({"cmd": "open", "kind": initial_kind,
+                                          "path": initial_extra})
+                    sent = send_command(payload)
+                else:
+                    sent = send_command(f"toggle {initial_kind}")
+                if sent:
                     return
                 time.sleep(0.05)
         return
@@ -494,7 +500,7 @@ def run(initial_kind, daemon_mode):
 
     host = TuiHost()
     if not daemon_mode:
-        host.show_kind(initial_kind, force=True)
+        host.show_kind(initial_kind, force=True, extra=initial_extra)
 
     def on_accept(_fd, _condition):
         try:
@@ -545,7 +551,16 @@ def run(initial_kind, daemon_mode):
 
 if __name__ == "__main__":
     daemon_mode = "--daemon" in sys.argv
-    requested = next((arg for arg in sys.argv[1:] if arg in KINDS), "apps")
+    args = sys.argv[1:]
+    requested = next((arg for arg in args if arg in KINDS), "apps")
+    initial_extra = None
+    try:
+        pos = args.index(requested)
+        if len(args) > pos + 1:
+            initial_extra = args[pos + 1]
+    except ValueError:
+        pass
     signal.signal(signal.SIGTERM, lambda *_a: Gtk.main_quit())
     signal.signal(signal.SIGINT, lambda *_a: Gtk.main_quit())
-    run(initial_kind=requested, daemon_mode=daemon_mode)
+    run(initial_kind=requested, daemon_mode=daemon_mode,
+        initial_extra=initial_extra)

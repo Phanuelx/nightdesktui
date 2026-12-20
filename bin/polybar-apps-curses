@@ -72,6 +72,7 @@ class Launcher:
         self.query = ""
         self.selected = 0
         self.scroll = 0
+        self.cat_scroll = 0
         self.filtered = []
         self.counts = {}
         for label, _ in self.categories:
@@ -80,9 +81,11 @@ class Launcher:
                 if label == "All" or pa.app_group(a) == label)
         self.host = socket.gethostname()
         self.user = getpass.getuser()
+        self.message = ""
         self.refresh()
 
     def refresh(self):
+        self.message = ""
         q = self.query.casefold()
         self.filtered = [
             a for a in self.apps
@@ -148,10 +151,17 @@ class Launcher:
         put(scr, 3, 0, "─" * w, cp(PAIR_DIM))
 
         # Sidebar.
-        cat_row = body_top
-        for label, _members in self.categories:
-            if cat_row >= footer_sep:
-                break
+        cat_h = max(1, body_h)
+        cat_idx = self.category_index()
+        if cat_idx < self.cat_scroll:
+            self.cat_scroll = cat_idx
+        elif cat_idx >= self.cat_scroll + cat_h:
+            self.cat_scroll = cat_idx - cat_h + 1
+        self.cat_scroll = max(0, min(self.cat_scroll, max(0, len(self.categories) - cat_h)))
+        for ci, (label, _members) in enumerate(self.categories):
+            if ci < self.cat_scroll or ci >= self.cat_scroll + cat_h:
+                continue
+            cat_row = body_top + (ci - self.cat_scroll)
             icon = pa.CATEGORY_ICONS.get(label, "\uf00a")
             count = str(self.counts.get(label, 0))
             text = f" {icon}  {label}"
@@ -162,7 +172,6 @@ class Launcher:
             else:
                 put(scr, cat_row, 0, text, cp(PAIR_WHITE), sidebar_w - 1)
                 put(scr, cat_row, sidebar_w - len(count) - 1, count, cp(PAIR_DIM))
-            cat_row += 1
 
         # Vertical divider and list.
         for y in range(body_top, footer_sep):
@@ -196,10 +205,13 @@ class Launcher:
 
         # Footer.
         put(scr, footer_sep, 0, "─" * w, cp(PAIR_DIM))
-        hint = " ↑↓ move   Tab category   Enter launch   Esc clear/close "
-        put(scr, footer_sep + 1, 1, hint, cp(PAIR_DIM))
+        hint = " ↑↓ move  Tab cat  Enter run  Esc close "
         count = f"{len(self.filtered)} app{'s' if len(self.filtered) != 1 else ''} "
-        put(scr, footer_sep + 1, max(1, w - len(count) - 1), count, cp(PAIR_DIM))
+        count_x = max(1, w - len(count) - 1)
+        left = f" {self.message}" if self.message else hint
+        left_role = cp(PAIR_PINK, curses.A_BOLD) if self.message else cp(PAIR_DIM)
+        put(scr, footer_sep + 1, 1, left, left_role, max(0, count_x - 1))
+        put(scr, footer_sep + 1, count_x, count, cp(PAIR_DIM))
         scr.refresh()
 
     def run(self, scr):
@@ -209,7 +221,14 @@ class Launcher:
         scr.keypad(True)
         while True:
             self.draw(scr)
+            h, w = scr.getmaxyx()
             ch = scr.getch()
+            if ch == -1:
+                continue
+            if h < 14 or w < 54:
+                if ch in (27, 3):
+                    return
+                continue
 
             if ch in (curses.KEY_UP,):
                 if self.filtered:
@@ -250,9 +269,12 @@ class Launcher:
             elif ch in (10, 13, curses.KEY_ENTER):
                 if self.filtered:
                     app = self.filtered[self.selected]
+                    err = pa.launch_app(app)
+                    if err:
+                        self.message = f"Could not launch {app['name']}: {err}"
+                        continue
                     curses.def_prog_mode()
                     curses.endwin()
-                    pa.launch_app(app)
                     return
             elif 32 <= ch <= 126:
                 self.query += chr(ch)

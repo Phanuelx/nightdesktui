@@ -4,7 +4,6 @@ import curses
 import datetime
 import json
 import os
-import shlex
 import shutil
 import socket
 import stat
@@ -79,8 +78,9 @@ def write_bookmarks(items):
             json.dump(items, fh, indent=2)
             fh.write("\n")
         os.replace(tmp, BOOKMARKS_FILE)
+        return True
     except OSError:
-        pass
+        return False
 
 
 def send_host_line(line):
@@ -165,10 +165,13 @@ class FileManager:
         self.place_scroll = 0
         self.place_visible_rows = 8
         self._reset_hits()
-        start = start_path or HOME
+        requested_start = start_path or HOME
+        start = requested_start
         if not os.path.isdir(start):
             start = HOME
         self.navigate_to(start, push=False, select_first=True, silent=True)
+        if start != requested_start:
+            self.set_msg(f"Not a folder: {requested_start} (opened Home)", "red")
 
     # places / mounts
     def build_places(self):
@@ -277,10 +280,7 @@ class FileManager:
                                          size, mtime, mode, False, target))
         except OSError as exc:
             self.set_msg(f"Cannot open folder: {exc}", "red")
-            if self.cwd != HOME and not self.entries:
-                self.cwd = HOME
-                self.refresh(select_first=True)
-            return
+            return False
         dirs = [e for e in entries if e.is_dir]
         files = [e for e in entries if not e.is_dir]
         keyfn = {
@@ -319,12 +319,23 @@ class FileManager:
             self.scroll = max(0, self.selected - self.list_visible_rows + 1)
         if self.scroll + self.list_visible_rows > len(self.entries):
             self.scroll = max(0, len(self.entries) - self.list_visible_rows)
+        return True
 
     def navigate_to(self, path, push=True, select_first=True, silent=False):
         path = os.path.abspath(os.path.expanduser(path))
         if not os.path.isdir(path):
             self.set_msg(f"Not a folder: {path}", "red")
             return False
+        prev = {
+            "cwd": self.cwd,
+            "filter": self.filter_query,
+            "multi": self.multi.copy(),
+            "selected": self.selected,
+            "scroll": self.scroll,
+            "entries": self.entries,
+            "back": self.back[:],
+            "fwd": self.fwd[:],
+        }
         if push and path != self.cwd:
             self.back.append(self.cwd)
             self.fwd.clear()
@@ -335,7 +346,26 @@ class FileManager:
         self.scroll = 0
         if not silent:
             self.msg = ""
-        self.refresh(select_first=select_first)
+        if not self.refresh(select_first=select_first):
+            if not prev["cwd"]:
+                self.cwd = HOME
+                self.filter_query = ""
+                self.multi.clear()
+                self.selected = 0
+                self.scroll = 0
+                if not self.refresh(select_first=True):
+                    self.entries = []
+                self.set_msg(f"Cannot open folder: {path}", "red")
+                return False
+            self.cwd = prev["cwd"]
+            self.filter_query = prev["filter"]
+            self.multi = prev["multi"]
+            self.selected = prev["selected"]
+            self.scroll = prev["scroll"]
+            self.entries = prev["entries"]
+            self.back = prev["back"]
+            self.fwd = prev["fwd"]
+            return False
         self.focus = "files"
         self.place_idx = max(0, self.active_place_index() or 0)
         # limit preview cache size
@@ -505,8 +535,8 @@ class FileManager:
         self.refresh(preferred_path=dest, select_first=False)
         self.set_msg(f"Renamed to {new_name}", "green")
 
-    def trash_targets(self):
-        targets = self.targets()
+    def trash_targets(self, paths=None):
+        targets = list(paths) if paths is not None else self.targets()
         if not targets:
             self.set_msg("Select an item first", "dim")
             return
@@ -529,8 +559,8 @@ class FileManager:
         self.refresh(select_first=False)
         self.set_msg(f"Moved {what} to Trash", "green")
 
-    def clipboard_set(self, op):
-        targets = self.targets()
+    def clipboard_set(self, op, paths=None):
+        targets = list(paths) if paths is not None else self.targets()
         if not targets:
             self.set_msg("Select an item first", "dim")
             return
@@ -622,21 +652,24 @@ class FileManager:
     def toggle_bookmark(self):
         path = self.cwd
         bm = read_bookmarks()
-        if path in bm:
-            bm.remove(path)
-            write_bookmarks(bm)
-            self.reload_places()
+        removing = path in bm
+        if removing:
+            bm = [p for p in bm if p != path]
+        else:
+            bm = bm + [path]
+        if not write_bookmarks(bm):
+            self.set_msg(f"Could not save bookmarks ({BOOKMARKS_FILE})", "red")
+            return
+        self.reload_places()
+        if removing:
             self.set_msg(f"Removed bookmark: {path}", "foreground-alt")
         else:
-            bm.append(path)
-            write_bookmarks(bm)
-            self.reload_places()
             self.set_msg(f"Bookmarked: {path}", "green")
 
     def launch_ncdu(self):
         try:
-            cmd = f"ncdu {shlex.quote(self.cwd)}"
-            subprocess.Popen(["ptyxis", "-x", cmd], start_new_session=True,
+            subprocess.Popen(["ptyxis", "--", "ncdu", self.cwd],
+                             start_new_session=True,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except Exception as exc:
             self.set_msg(f"Could not launch ncdu: {exc}", "red")
@@ -796,18 +829,19 @@ class FileManager:
                        self.theme.attr("rose", "surface-hi", bold=True))
                 if ih > 3:
                     tt.put(self.scr, iy + 3, ix + 1,
-                           tt.fit("y / Enter = Yes   ·   n / Esc = Cancel", iw - 2),
+                           tt.fit("y = Yes   ·   n / Esc / Enter = Cancel", iw - 2),
                            self.theme.attr("dim", "surface-hi"))
                 yes_rect = (yes_x - 1, yes_x + len(yes_label), btns_y)
                 no_rect = (no_x - 1, no_x + len(no_label), btns_y)
+            can_confirm = inner is not None
             self.scr.refresh()
             ch = self.scr.getch()
             if ch in (ord("y"), ord("Y")):
-                return True
-            if ch in (ord("n"), ord("N"), 27):
+                if can_confirm:
+                    return True
+                continue
+            if ch in (ord("n"), ord("N"), 27, 10, 13, curses.KEY_ENTER):
                 return False
-            if ch in (10, 13, curses.KEY_ENTER):
-                return True
             if ch == curses.KEY_MOUSE:
                 try:
                     _, mx, my, _, bstate = curses.getmouse()
@@ -829,9 +863,10 @@ class FileManager:
                 ("↑↓ / j k", "move selection"),
                 ("Enter / → / double-click", "open folder or file"),
                 ("Backspace / ←", "parent folder"),
-                ("Tab", "switch between Files and Places"),
+                ("Tab / Shift+Tab", "switch between Files and Places"),
                 ("~", "go home"),
-                ("1-9", "jump to mount point"),
+                ("1-9", "jump to mount point (Files pane)"),
+                ("q / Esc", "close panel (Esc clears filter/selection first)"),
             ]),
             ("ORGANIZE", [
                 ("Space", "toggle multi-select"),
@@ -842,7 +877,7 @@ class FileManager:
                 ("c / x / v", "copy / cut / paste"),
                 ("y", "copy path to clipboard"),
                 ("b", "bookmark / unbookmark current folder"),
-                ("/", "filter current folder (Esc clears)"),
+                ("/", "filter folder (Esc in list clears)"),
                 (".", "show / hide dotfiles"),
                 ("s", "cycle sort (or click headers)"),
                 ("d", "open ncdu disk analyzer here"),
@@ -855,55 +890,108 @@ class FileManager:
                 ("right-click", "context actions menu"),
             ]),
         ]
-        while True:
-            h, w = self.scr.getmaxyx()
-            bw = min(max(66, 72), w - 6)
-            lines = []
-            for head, items in sections:
-                lines.append(("head", head))
-                for key, desc in items:
-                    lines.append(("item", f" {key:<24} {desc}"))
-                lines.append(("blank", ""))
-            bh = min(len(lines) + 1, h - 4)
-            inner, (bx, by, bw, bh) = self._overlay_card("FILES · HELP", bw, bh, "pink")
-            if inner:
-                ix, iy, iw, ih = inner
-                for li, (kind, text) in enumerate(lines[:ih]):
-                    if kind == "head":
-                        tt.put(self.scr, iy + li, ix + 1, text,
-                               self.theme.attr("pink", "surface-hi", bold=True))
-                    elif kind == "item":
-                        tt.put(self.scr, iy + li, ix + 1, tt.fit(text, iw - 2),
-                               self.theme.attr("foreground-alt", "surface-hi"))
-                tt.put(self.scr, iy + ih - 1, ix + 1,
-                       tt.fit("press any key or click to close", iw - 2),
-                       self.theme.attr("dim", "surface-hi"))
-            self.scr.refresh()
-            ch = self.scr.getch()
-            if ch == curses.KEY_MOUSE:
-                try:
-                    _, mx, my, _, bstate = curses.getmouse()
-                except curses.error:
+        top = 0
+        old_timeout = 500
+        try:
+            self.scr.timeout(-1)
+            while True:
+                h, w = self.scr.getmaxyx()
+                bw = min(max(66, 72), w - 6)
+                lines = []
+                for head, items in sections:
+                    lines.append(("head", head))
+                    for key, desc in items:
+                        lines.append(("item", f" {key:<24} {desc}"))
+                    lines.append(("blank", ""))
+                available_h = max(3, h - 4)
+                bh = min(len(lines) + 3, available_h)
+                inner, (bx, by, bw, bh) = self._overlay_card("FILES · HELP", bw, bh, "pink")
+                visible = 0
+                max_top = 0
+                if inner:
+                    ix, iy, iw, ih = inner
+                    visible = max(1, ih - 1)
+                    max_top = max(0, len(lines) - visible)
+                    top = min(max(0, top), max_top)
+                    for li, (kind, text) in enumerate(lines[top:top + visible]):
+                        if kind == "head":
+                            tt.put(self.scr, iy + li, ix + 1, text,
+                                   self.theme.attr("pink", "surface-hi", bold=True))
+                        elif kind == "item":
+                            tt.put(self.scr, iy + li, ix + 1, tt.fit(text, iw - 2),
+                                   self.theme.attr("foreground-alt", "surface-hi"))
+                    footer = "↑↓ PgUp/PgDn scroll · any other key closes"
+                    if max_top > 0:
+                        last = min(len(lines), top + visible)
+                        footer = f"{top + 1}-{last}/{len(lines)}  " + footer
+                    tt.put(self.scr, iy + ih - 1, ix + 1,
+                           tt.fit(footer, iw - 2),
+                           self.theme.attr("dim", "surface-hi"))
+                self.scr.refresh()
+                ch = self.scr.getch()
+                if ch == -1:
                     continue
-                if bstate & (getattr(curses, "BUTTON1_CLICKED", 0) |
-                             getattr(curses, "BUTTON1_PRESSED", 0)):
+                if ch == curses.KEY_RESIZE:
+                    continue
+                if ch == curses.KEY_MOUSE:
+                    try:
+                        _, mx, my, _, bstate = curses.getmouse()
+                    except curses.error:
+                        continue
+                    if bstate & (getattr(curses, "BUTTON4_PRESSED", 0) |
+                                 getattr(curses, "BUTTON4_CLICKED", 0)):
+                        top = max(0, top - 3)
+                        continue
+                    if bstate & (getattr(curses, "BUTTON5_PRESSED", 0) |
+                                 getattr(curses, "BUTTON5_CLICKED", 0)):
+                        top = min(max_top, top + 3)
+                        continue
+                    if bstate & (getattr(curses, "BUTTON1_CLICKED", 0) |
+                                 getattr(curses, "BUTTON1_PRESSED", 0)):
+                        return
+                    continue
+                if ch in (curses.KEY_DOWN, ord("j")):
+                    top = min(max_top, top + 1)
+                elif ch in (curses.KEY_UP, ord("k")):
+                    top = max(0, top - 1)
+                elif ch in (curses.KEY_NPAGE, ord(" ")):
+                    top = min(max_top, top + max(1, visible - 1))
+                elif ch == curses.KEY_PPAGE:
+                    top = max(0, top - max(1, visible - 1))
+                elif ch == curses.KEY_HOME:
+                    top = 0
+                elif ch == curses.KEY_END:
+                    top = max_top
+                else:
                     return
-            elif ch != curses.KEY_RESIZE:
-                return
+        finally:
+            try:
+                self.scr.timeout(old_timeout)
+            except curses.error:
+                pass
 
     # context menu
     def open_context_menu(self, mx, my, idx=None):
         items = []
         entry = self.entries[idx] if idx is not None and 0 <= idx < len(self.entries) else None
         if entry is not None and not entry.is_parent:
+            if entry.path in self.multi and self.multi:
+                paths = [p for p in sorted(self.multi) if os.path.lexists(p)]
+                if not paths:
+                    paths = [entry.path]
+            else:
+                paths = [entry.path]
+            suffix = f" ({len(paths)})" if len(paths) > 1 else ""
             items.append(("Open", lambda e=entry: self.activate_entry(e)))
             if entry.path in self.multi:
                 items.append(("Deselect", lambda e=entry: self.toggle_multi(e)))
             else:
                 items.append(("Select", lambda e=entry: self.toggle_multi(e)))
+            items.append((f"Copy{suffix}", lambda p=paths: self.clipboard_set("copy", p)))
+            items.append((f"Cut{suffix}", lambda p=paths: self.clipboard_set("cut", p)))
+            items.append((f"Copy path{suffix}", lambda p=paths: self.copy_paths(p)))
             items.append(("Rename", self.rename_entry))
-            items.append(("Copy path", self.copy_paths))
-            items.append(("Move to Trash", self.trash_targets))
+            items.append((f"Move to Trash{suffix}", lambda p=paths: self.trash_targets(p)))
         else:
             items.append(("New folder", self.new_folder))
             if self.clipboard and self.clipboard.get("paths"):
@@ -1150,12 +1238,13 @@ class FileManager:
 
         # file list
         f_title = "CONTENTS"
+        item_count = sum(1 for e in self.entries if not e.is_parent)
         if self.filter_query:
             tr = f"filter: {self.filter_query}"
         elif self.sort_key != "name" or self.sort_reverse:
             tr = f"sort: {self.sort_key} {'↓' if self.sort_reverse else '↑'}"
         else:
-            tr = f"{len(self.entries)} item{'s' if len(self.entries) != 1 else ''}"
+            tr = f"{item_count} item{'s' if item_count != 1 else ''}"
         inner = tt.draw_card(scr, t, main_y, x_main, main_h, main_w, f_title,
                              accent="green", focused=self.focus == "files",
                              title_right=tr)
@@ -1236,11 +1325,13 @@ class FileManager:
                         tt.put(scr, ry, ix + mtime_x, tt.fit(mt, 12),
                                t.attr("dim", bg))
                     self.hits["list"].append((ry, ei))
-            else:
-                tt.put(scr, list_top + 1, ix + 2,
-                       tt.fit("Empty folder" if not self.filter_query else
-                              f"No matches for '{self.filter_query}'", iw - 4),
-                       t.attr("dim", "surface"))
+            if item_count == 0:
+                row_y = list_top + (1 if self.entries else 0)
+                if row_y < iy + ih:
+                    msg = ("Empty folder" if not self.filter_query else
+                           f"No matches for '{self.filter_query}'")
+                    tt.put(scr, row_y, ix + 2, tt.fit(msg, iw - 4),
+                           t.attr("dim", "surface"))
 
         # right column: storage
         nm = len(self.mounts)
@@ -1249,9 +1340,14 @@ class FileManager:
             storage_h = min(max(5, storage_inner + 2), max(5, main_h - 8))
         else:
             storage_h = 5
+        visible_mounts = min(nm, max(0, (storage_h - 1) // 4))
+        if nm and visible_mounts < nm:
+            storage_title = f"{visible_mounts} of {nm} mounts"
+        else:
+            storage_title = f"{nm} mount{'s' if nm != 1 else ''}"
         inner = tt.draw_card(scr, t, main_y, x_right, storage_h, right_w,
                              "STORAGE", accent="green",
-                             title_right=f"{nm} mount{'s' if nm != 1 else ''}")
+                             title_right=storage_title)
         if inner:
             ix, iy, iw, ih = inner
             self.hits["storage_box"] = (ix, iy, iw, ih)
@@ -1404,8 +1500,8 @@ class FileManager:
         tt.put(scr, h - 2, 1, tt.fit(left, max_left), left_attr)
         if right_txt:
             tt.put(scr, h - 2, w - len(right_txt) - 1, right_txt, t.attr("dim"))
-        hints = ("↑↓ move · ↵ open · ⌫ up · Tab pane · Space sel · / filter · . hidden · "
-                 "F2 ren · F7 mkdir · F8 trash · c/x/v copy · b mark · d ncdu · ? help · q quit")
+        hints = ("↑↓ move · ↵ open · Space sel · F8 trash · c/x/v · y path · "
+                 "F2 ren · F7 mkdir · ? help · q quit")
         tt.put(scr, h - 1, 1, tt.fit(hints, w - 2), t.attr("dim"))
 
         self.draw_menu()
@@ -1568,11 +1664,19 @@ class FileManager:
             if time.monotonic() - self.last_mount_refresh >= 5.0:
                 self.refresh_mounts()
             self.draw(scr)
+            to_minute = 60.0 - (time.time() % 60.0)
+            to_mounts = max(0.05, 5.0 - (time.monotonic() - self.last_mount_refresh))
+            scr.timeout(max(50, int(min(to_minute, to_mounts) * 1000)))
             try:
                 ch = scr.getch()
             except KeyboardInterrupt:
                 break
             if ch == -1:
+                continue
+            h, w = scr.getmaxyx()
+            if h < 27 or w < 100:
+                if ch in (ord("q"), 27, 3):
+                    break
                 continue
             if self.menu:
                 self.handle_menu_key(ch)
@@ -1646,7 +1750,9 @@ class FileManager:
                     self.go_home()
                 elif ch in (ord("f"), ord("F")):
                     self.focus = "files"
-                continue
+                    continue
+                # other file-pane shortcuts switch focus and act on Files
+                self.focus = "files"
 
             # file list navigation
             if ch in (curses.KEY_UP, ord("k")):

@@ -11,7 +11,7 @@ keyboard shortcuts send commands to that host.
 
 ### Dashboard
 
-- Storage usage for each mounted filesystem, with bars, used and free space.
+- Storage usage for mounted filesystems (up to four shown, with an overflow count), with bars, used and free space.
 - Places list for common home folders, plus bookmarks shared with Files.
 - Palette card showing the current colors read from `colors.json`.
 - Live CPU, RAM, swap, GPU temperature/utilization/power, load and uptime.
@@ -121,8 +121,8 @@ missing, the built-in fallback palette is used.
 
 `bin/polybar-wallpaper-theme` can generate `colors.ini`, `colors.json` and
 `colors.sh` from the current desktop wallpaper and restart Polybar and the
-TUI host when the wallpaper changes. It uses the `DP-0` monitor name by
-default. Set `POLYBAR_THEME_MONITOR` to another output name if needed:
+TUI host when the wallpaper changes. It detects monitor names from
+`xfce4-desktop`. Set `POLYBAR_THEME_MONITOR` to limit it to one output:
 
 ```sh
 POLYBAR_THEME_MONITOR=HDMI-0 ~/.local/bin/polybar-wallpaper-theme --once
@@ -168,7 +168,7 @@ POLYBAR_THEME_MONITOR=HDMI-0 ~/.local/bin/polybar-wallpaper-theme --once
 | `s` | cycle sort order |
 | `d` | open ncdu in current folder |
 | `?` | help |
-| `q` | close panel |
+| `q` or `Esc` | close panel (Esc clears filter or selection first) |
 
 ## Repository layout
 

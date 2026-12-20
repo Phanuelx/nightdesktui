@@ -14,7 +14,7 @@ DEFAULT_ROLES = {
     "surface-hi": "#1e2c39",
     "foreground": "#e6e8ea",
     "foreground-alt": "#aeb8c2",
-    "dim": "#5b7995",
+    "dim": "#7c94ab",
     "separator": "#2f465b",
     "blue": "#96afd9",
     "sky": "#a6e2e7",
@@ -34,7 +34,7 @@ DEFAULT_ROLES = {
 DEFAULT_ANSI = [
     "#0d1319", "#dd9488", "#97d8cc", "#e7dda6",
     "#96afd9", "#cba3dc", "#a6e2e7", "#e6e8ea",
-    "#5b7995", "#dd9488", "#b1e2d9", "#efe8c2",
+    "#7c94ab", "#dd9488", "#b1e2d9", "#efe8c2",
     "#b0c3e2", "#dda6d1", "#c2ebef", "#ffffff",
 ]
 
