@@ -2,56 +2,95 @@
 
 TUI panel and file manager for a Polybar/XFCE desktop.
 
-The project runs one GTK/VTE terminal in an always-on-top window. A small
-socket server switches the visible view between the dashboard, file manager,
-app launcher, NetworkManager TUI and calendar. Polybar buttons and XFCE
-keyboard shortcuts send commands to that host.
+Night Desk runs one always-on-top GTK/VTE terminal and switches its contents
+over a local Unix socket. Polybar buttons and keyboard shortcuts can open the
+dashboard, file manager, app launcher, NetworkManager TUI and clock without
+spawning a new window each time.
+
+![Night Desk dashboard](docs/screenshots/dashboard.png)
+
+| Files | Applications |
+| --- | --- |
+| ![Files](docs/screenshots/files.png) | ![Applications](docs/screenshots/apps.png) |
+
+![Calendar](docs/screenshots/calendar.png)
+
+Screenshots use a demo home directory with sample files.
 
 ## Views
 
 ### Dashboard
 
-- Storage usage for mounted filesystems (up to four shown, with an overflow count), with bars, used and free space.
-- Places list for common home folders, plus bookmarks shared with Files.
-- Palette card showing the current colors read from `colors.json`.
-- Live CPU, RAM, swap, GPU temperature/utilization/power, load and uptime.
-- Network summary: hostname, interface, IPv4, Wi-Fi SSID, gateway.
+- Storage cards for mounted filesystems with bars, used and free space.
+- Places and bookmarks shared with Files.
+- Palette card showing the colors read from `colors.json`.
+- CPU, RAM, swap, optional GPU stats, load and uptime, sampled in the
+  background.
+- Network summary: hostname, interface, IPv4, Wi-Fi SSID and gateway.
 - Action list: Files, Applications, Wi-Fi, Calendar, Terminal, ncdu, Close.
+- Places scroll with the selection, and the System and Network cards share
+  space at smaller panel heights.
 
 ### Files
 
-- Directory browser with preview pane and storage panel.
+- Directory browser with an async preview pane and storage panel.
+- Async folder scanning, async previews and background mount refreshes keep
+  the interface responsive on large folders and slow mounts.
+- Copy, cut, paste and trash run in the background with a progress dialog and
+  `Esc` to cancel.
+- Paste conflicts offer Replace, Skip or Keep both. Trash asks for confirmation
+  and defaults to cancel.
 - Mouse: click to select, double-click to open, checkbox to multi-select,
   right-click context menu, wheel scroll, clickable toolbar, sortable column
-  headers, clickable sidebar places/mounts and storage rows.
-- Keyboard: arrows/j/k, Enter, Backspace, Tab, Space, `/` filter, `.` hidden,
-  `F2` rename, `F7` new folder, `F8`/Delete trash, `c`/`x`/`v` copy/cut/paste,
-  `b` bookmark, `s` sort, `d` ncdu, `?` help, `q` quit.
-- Trash uses `gio trash`. Files are moved to trash only after confirmation.
+  headers, clickable sidebar places/mounts, and clickable storage rows.
+- Keyboard: arrows or `j`/`k`, Enter, Backspace, Tab, Space, `/` filter,
+  `.` hidden files, `F2` rename, `F7` new folder, `F8`/Delete trash,
+  `c`/`x`/`v` copy/cut/paste, `y` copy path, `b` bookmark, `s` sort, `d` ncdu,
+  `?` help, `q` quit.
+- Cut/copy clipboard, multi-selection, last folder, filter, sort, hidden-file
+  toggle and selected item are restored the next time Files opens.
+- File prompts accept Unicode names and support cursor editing keys.
+- Trash uses `gio trash`. Copy path uses the first available of `wl-copy` on
+  Wayland, then `xclip`, `xsel` or `wl-copy`.
 
-### Other views
+### Applications
 
-The existing `apps`, `wifi` and `calendar` views are still available from the
-same host.
+- Search installed desktop entries, filter by category and launch apps.
+- Remembers the last search, category and selected app.
+- Terminal apps use the detected terminal emulator (`ptyxis`, `xfce4-terminal`,
+  `gnome-terminal`, `kgx`, `konsole`, `kitty`, `alacritty`, `wezterm`, `foot`
+  or `xterm`).
+- Launch errors are shown in the status line.
+
+### Calendar
+
+- Large clock, month view and timezone settings summary.
+- Remembers the last viewed month and refreshes today's highlight at midnight.
+
+### Wi-Fi
+
+- Runs `nmtui` inside the panel when NetworkManager's TUI is installed.
 
 ## Requirements
 
 - Python 3.9 or newer
 - PyGObject with GTK 3, VTE 2.91 and Pango
 - `psutil`
-- `xprop`, `xfconf-query` and `polybar-msg` for wallpaper palette sync
-- Optional packages:
+- A Nerd Font patched monospace font, currently `BlexMono Nerd Font`
+- One terminal emulator for File/terminal/ncdu actions (`ptyxis` is the
+  fallback; see the supported list above)
+- Optional:
+  - `xprop`, `xfconf-query` and `polybar-msg` for wallpaper palette sync
+  - `xwininfo` to detect the Polybar window inset (falls back to 34 px)
   - Pillow (`PIL`) for `polybar-wallpaper-theme`
   - `nvidia-smi` for GPU stats
   - `nmcli` for the Wi-Fi name in the dashboard
   - `timedatectl` for the calendar timezone display
-  - `gio` for moving files to trash
+  - `gio` for moving files to Trash
   - `xclip`, `xsel` or `wl-clipboard` for copying paths to the clipboard
   - `ncdu` for the disk analyzer action
-  - `ptyxis` for Terminal and ncdu actions
   - `xdg-open` for opening files
-  - `gcc` and libX11 headers to build `x11-above`
-- Nerd Font patched monospace font, currently `BlexMono Nerd Font`
+  - `gcc` and libX11 headers to build the `x11-above` helper
 
 On Debian/Ubuntu:
 
@@ -64,7 +103,7 @@ sudo apt install python3 python3-gi python3-psutil python3-pil \
 ## Install
 
 ```sh
-git clone <your-repo-url> nightdesktui
+git clone https://github.com/Phanuelx/nightdesktui.git
 cd nightdesktui
 ./install.sh
 ```
@@ -99,7 +138,25 @@ The modules use `${colors.pink}` and `${colors.green}`, so your Polybar
 config needs the `colors.ini` file included (the example palette is installed
 if you do not have one).
 
-## Shortcuts
+## Commands and desktop shortcuts
+
+`polybar-tui` is the command that talks to the resident host:
+
+```sh
+~/.local/bin/polybar-tui dashboard
+~/.local/bin/polybar-tui files
+~/.local/bin/polybar-tui files /path/to/folder
+~/.local/bin/polybar-tui apps
+~/.local/bin/polybar-tui wifi
+~/.local/bin/polybar-tui calendar
+```
+
+Running the same command again toggles the panel. Passing a folder after
+`files` opens Files at that path. Starting `polybar-tui --daemon` runs the
+resident host in the foreground; use the desktop entry or a background job to
+start it at login.
+
+XFCE keyboard shortcuts:
 
 ```sh
 xfconf-query -c xfce4-keyboard-shortcuts \
@@ -114,6 +171,150 @@ xfconf-query -c xfce4-keyboard-shortcuts \
 Remove `-n` if a property already exists. On a default XFCE desktop
 `<Super>e` traditionally opens Thunar; this shortcut replaces it with Files.
 
+Clicking another window hides the panel. It can also be closed from the
+dashboard or with `q` / `Esc` in the focused view.
+
+## Keyboard reference
+
+The panel is keyboard-first. All keys below are built in and work without
+configuration.
+
+### Dashboard
+
+| Key | Action |
+| --- | --- |
+| `Tab` / `Shift+Tab` | switch between Storage, Places and Actions |
+| `Up` / `Down` or `j` / `k` | move selection in the focused card |
+| `Enter` or click | open the selected storage, place or action |
+| `1`-`4` | open the matching visible mount point in Files |
+| `F` | open Files in the home folder |
+| `A` | open Applications |
+| `W` | open Wi-Fi |
+| `C` | open Calendar |
+| `T` | open a terminal |
+| `D` | launch ncdu on the home folder |
+| `R` or `F5` | refresh stats and places |
+| `Q` or `Esc` | close the panel |
+
+### Files
+
+| Key | Action |
+| --- | --- |
+| `Up` / `Down` or `j` / `k` | move selection |
+| `PgUp` / `PgDn` | move by one page |
+| `Home` / `End` | first or last item |
+| `Enter`, `l` or `Right` | open folder or file |
+| Double-click | open folder or file |
+| `Backspace` or `Left` | parent folder |
+| `Tab` / `Shift+Tab` | switch focus between Files and Places |
+| `Space` | toggle multi-select and move down |
+| `Ctrl+A` | select all items in the current listing |
+| `/` | filter the current folder |
+| `Esc` | clear filter, then selection, then close the panel |
+| `.` | show or hide dotfiles |
+| `F2` | rename selected item |
+| `F7` | new folder |
+| `F8` or `Delete` | move selection to Trash after confirmation |
+| `c` / `x` / `v` | copy / cut / paste |
+| `y` | copy selected paths to the clipboard |
+| `b` | bookmark or unbookmark current folder |
+| `s` | cycle sort: name, size, modified |
+| `d` | open ncdu in the current folder |
+| `r` or `F5` | refresh folder, mounts and places |
+| `~` | go to the home folder |
+| `1`-`9` | open the matching mount point |
+| `?` | open the help overlay |
+| `q` | close the panel |
+| Right-click | context actions for the clicked item |
+
+Sidebar Places focus accepts the arrow keys, `j`/`k`, `Home`/`End`, `Enter`
+to open a place, `Left`/`Backspace` for the parent folder, `y` to copy a
+place path, `b` to bookmark the current folder, and `f` to return to Files.
+Other Files shortcuts switch focus back to the Files pane and run there.
+
+Prompts (rename, new folder, filter):
+
+| Key | Action |
+| --- | --- |
+| `Left` / `Right` | move the text cursor |
+| `Home` / `Ctrl+A` | start of line |
+| `End` / `Ctrl+E` | end of line |
+| `Backspace` / `Delete` | delete before or at the cursor |
+| `Ctrl+U` | clear the prompt |
+| `Enter` | apply |
+| `Esc` | cancel |
+
+Trash confirmation dialog:
+
+| Key | Action |
+| --- | --- |
+| `y` | confirm moving to Trash |
+| `n`, `Esc` or `Enter` | cancel |
+
+Paste conflict dialog:
+
+| Key | Action |
+| --- | --- |
+| `r` | replace existing items |
+| `s` or `Enter` | skip existing items |
+| `k` | keep both (adds ` (copy)` to the new name) |
+| `Esc` | cancel the paste |
+
+Background operation dialog:
+
+| Key | Action |
+| --- | --- |
+| `Esc`, `q` or `Ctrl+C` | request cancel |
+
+Help overlay:
+
+| Key | Action |
+| --- | --- |
+| `Up` / `Down` or `k` / `j` | scroll one line |
+| `PgUp` / `PgDn` or `Space` | scroll one page |
+| `Home` / `End` | top or bottom |
+| any other key or click | close help |
+
+### Applications
+
+| Key | Action |
+| --- | --- |
+| type printable characters | search application names and descriptions |
+| `Backspace` | delete the last search character |
+| `Esc` | clear search first, then close the view |
+| `Up` / `Down` | move selection |
+| `PgUp` / `PgDn` | move by ten items |
+| `Home` / `End` | first or last item |
+| `Tab` / `Right` / `Shift+Tab` / `Left` | next or previous category |
+| `Enter` | launch selected application |
+
+### Calendar
+
+| Key | Action |
+| --- | --- |
+| `Left` / `Right` | previous or next month |
+| `Up` / `Down` | previous or next year |
+| `Home` | jump to today's month |
+| `s` | show timezone and NTP settings |
+| any key in settings | return to the calendar |
+| `q` or `Esc` | close the view |
+
+### Wi-Fi
+
+The Wi-Fi view runs `nmtui`. Use its default keys (`Tab` and arrows to move,
+`Enter` to activate, `Esc` or `Exit` to leave).
+
+## Environment variables
+
+| Variable | Purpose |
+| --- | --- |
+| `POLYBAR_THEME_MONITOR` | limit wallpaper palette detection to one monitor |
+| `POLYBAR_TUI_FONT` | VTE font name, defaults to `BlexMono Nerd Font 11` |
+| `POLYBAR_TUI_TOP_GAP` | top bar inset in pixels, overrides detection |
+| `POLYBAR_TUI_BOTTOM_GAP` | bottom bar inset in pixels, overrides detection |
+| `POLYBAR_TERMINAL` | terminal emulator command to use for app launches |
+| `POLYBAR_TUI_STATE_DIR` | view state directory, defaults to `$XDG_CACHE_HOME/polybar-tui/state` or `~/.cache/polybar-tui/state` |
+
 ## Palette
 
 The TUI apps and host read `~/.config/polybar/colors.json`. If the file is
@@ -122,61 +323,33 @@ missing, the built-in fallback palette is used.
 `bin/polybar-wallpaper-theme` can generate `colors.ini`, `colors.json` and
 `colors.sh` from the current desktop wallpaper and restart Polybar and the
 TUI host when the wallpaper changes. It detects monitor names from
-`xfce4-desktop`. Set `POLYBAR_THEME_MONITOR` to limit it to one output:
+`xfce4-desktop`, watches for wallpaper changes, and only imports Pillow when
+a palette needs to be extracted. Set `POLYBAR_THEME_MONITOR` to limit it to
+one output:
 
 ```sh
 POLYBAR_THEME_MONITOR=HDMI-0 ~/.local/bin/polybar-wallpaper-theme --once
 ```
 
-## Keyboard reference
+## Tests
 
-### Dashboard
+The test suite covers theme and width helpers, file operations, async
+previews and scans, state restore, terminal command selection, view state and
+PTY smoke tests for each curses view.
 
-| Key | Action |
-| --- | --- |
-| `Tab` / `Shift+Tab` | switch between Storage, Places and Actions |
-| `Up` / `Down` or `j` / `k` | move selection in the focused card |
-| `Enter` or click | open selected item |
-| `1`-`9` | open the matching mount point in Files |
-| `F` | open Files in home |
-| `A` | open Applications |
-| `W` | open Wi-Fi |
-| `C` | open Calendar |
-| `T` | open a terminal |
-| `D` | launch ncdu on home |
-| `R` | refresh stats |
-| `Q` or `Esc` | close panel |
-
-### Files
-
-| Key | Action |
-| --- | --- |
-| `Up` / `Down` or `j` / `k` | move selection |
-| `Enter` or double-click | open folder or file |
-| `Backspace` or `Left` | parent folder |
-| `Tab` | switch focus between Files and Places |
-| `Space` | toggle multi-select |
-| `Ctrl+A` | select all |
-| `/` | filter current folder |
-| `.` | show or hide dotfiles |
-| `F2` | rename |
-| `F7` | new folder |
-| `F8` or `Delete` | move to trash after confirmation |
-| `c` / `x` / `v` | copy / cut / paste |
-| `y` | copy path of selected items to clipboard |
-| `b` | bookmark or unbookmark current folder |
-| `s` | cycle sort order |
-| `d` | open ncdu in current folder |
-| `?` | help |
-| `q` or `Esc` | close panel (Esc clears filter or selection first) |
+```sh
+python3 -m unittest discover -s tests -v
+```
 
 ## Repository layout
 
 ```text
-bin/       polybar-tui, dashboard, files, apps, calendar, palette helper
-lib/       tui_theme.py, polybar_apps.py
-helpers/   x11-above.c
-examples/  Polybar modules, default palette files, autostart desktop entry
+bin/              polybar-tui host, dashboard, files, apps, calendar, palette helper
+lib/              tui_theme.py, tui_ops.py, tui_state.py, tui_terminal.py, polybar_apps.py
+helpers/          x11-above.c
+examples/         Polybar modules, default palette files, autostart desktop entry
+docs/screenshots/ README screenshots
+tests/            unittest suite and PTY smoke tests
 ```
 
 ## License
