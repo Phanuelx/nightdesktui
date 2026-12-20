@@ -268,8 +268,13 @@ def panel_insets(target, on_refresh=None):
             start = True
     if start:
         try:
-            screen = Gdk.Screen.get_default()
-            screen_size = (screen.get_width(), screen.get_height())
+            display = Gdk.Display.get_default()
+            max_x = max_y = 0
+            for i in range(display.get_n_monitors()):
+                geom = display.get_monitor(i).get_geometry()
+                max_x = max(max_x, geom.x + geom.width)
+                max_y = max(max_y, geom.y + geom.height)
+            screen_size = (max_x, max_y)
         except Exception:
             screen_size = (target.width, target.height)
 
