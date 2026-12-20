@@ -2,5 +2,6 @@ __pycache__/
 *.py[cod]
 *.log
 *.sock
+*.tmp
 .venv/
 helpers/x11-above

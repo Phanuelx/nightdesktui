@@ -144,7 +144,7 @@ def launch_app(app):
     if not args:
         return
     if app["terminal"]:
-        args = ["ptyxis", "-x"] + args
+        args = ["ptyxis", "--"] + args
     try:
         subprocess.Popen(args, start_new_session=True,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

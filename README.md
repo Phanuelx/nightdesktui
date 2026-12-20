@@ -39,25 +39,26 @@ same host.
 - Python 3.9 or newer
 - PyGObject with GTK 3, VTE 2.91 and Pango
 - `psutil`
-- `xprop` and `xrandr` for palette sync
+- `xprop`, `xfconf-query` and `polybar-msg` for wallpaper palette sync
 - Optional packages:
   - Pillow (`PIL`) for `polybar-wallpaper-theme`
   - `nvidia-smi` for GPU stats
   - `nmcli` for the Wi-Fi name in the dashboard
+  - `timedatectl` for the calendar timezone display
   - `gio` for moving files to trash
   - `xclip`, `xsel` or `wl-clipboard` for copying paths to the clipboard
   - `ncdu` for the disk analyzer action
   - `ptyxis` for Terminal and ncdu actions
   - `xdg-open` for opening files
   - `gcc` and libX11 headers to build `x11-above`
-- Nerd Font patched monospace font, currently `BlexMono Nerd Font Mono`
+- Nerd Font patched monospace font, currently `BlexMono Nerd Font`
 
 On Debian/Ubuntu:
 
 ```sh
 sudo apt install python3 python3-gi python3-psutil python3-pil \
   gir1.2-gtk-3.0 gir1.2-vte-2.91 gir1.2-pango-1.0 \
-  libx11-dev gcc x11-utils x11-xserver-utils
+  libx11-dev gcc x11-utils xclip
 ```
 
 ## Install

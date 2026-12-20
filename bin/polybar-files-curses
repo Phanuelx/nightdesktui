@@ -11,6 +11,7 @@ import stat
 import subprocess
 import sys
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
 
 os.environ.setdefault("ESCDELAY", "25")
@@ -41,6 +42,9 @@ VIDEO_EXTS = {".mp4", ".mkv", ".avi", ".mov", ".webm", ".wmv", ".flv", ".m4v"}
 ARCHIVE_EXTS = {".zip", ".tar", ".gz", ".bz2", ".xz", ".7z", ".rar", ".zst", ".tgz", ".deb", ".rpm", ".snap"}
 DOC_EXTS = {".doc", ".docx", ".odt", ".rtf", ".xls", ".xlsx", ".ods", ".ppt", ".pptx", ".odp"}
 TEXT_EXTS = {".txt", ".log", ".csv", ".tsv", ".env", ".gitignore", ".desktop", ".service"}
+PREVIEW_CACHE_SIZE = 32
+PREVIEW_SCAN_LIMIT = 5000
+PREVIEW_LINE_CHARS = 2000
 
 
 @dataclass
@@ -91,7 +95,7 @@ def send_host_line(line):
         return False
 
 
-def icon_and_role(name, is_dir, is_parent=False, is_link=False):
+def icon_and_role(name, is_dir, is_parent=False, is_link=False, mode=0):
     if is_parent:
         return "\uf062", "sky"
     if is_link:
@@ -115,7 +119,7 @@ def icon_and_role(name, is_dir, is_parent=False, is_link=False):
         return "\uf1c2", "cyan"
     if ext in TEXT_EXTS:
         return "\uf0f6", "foreground-alt"
-    if os.access(name, os.X_OK) and not os.path.isdir(name):
+    if not is_dir and mode & 0o111:
         return "\uf120", "orange"
     return "\uf15b", "foreground-alt"
 
@@ -154,7 +158,7 @@ class FileManager:
         self.last_click = (0.0, -1, "none")
         self.last_btn = (0.0, -1, -1)
         self.menu = None
-        self.preview_cache = {}
+        self.preview_cache = OrderedDict()
         self.last_mount_refresh = time.monotonic()
         self.hits = {}
         self.list_visible_rows = 20
@@ -294,9 +298,9 @@ class FileManager:
         if not self.show_hidden:
             self.multi = {p for p in self.multi
                           if os.path.basename(p) and not os.path.basename(p).startswith(".")}
-        if self.filter_query:
-            self.multi = {p for p in self.multi
-                          if p in {e.path for e in self.entries}}
+        if self.filter_query and self.multi:
+            entry_paths = {e.path for e in self.entries}
+            self.multi = {p for p in self.multi if p in entry_paths}
         idx = None
         if old_path:
             for i, e in enumerate(self.entries):
@@ -643,33 +647,41 @@ class FileManager:
     # preview data
     def preview_data(self, entry):
         key = (entry.path, entry.mtime, entry.size, entry.is_dir,
-               entry.is_link, entry.is_parent, self.show_hidden)
-        if key in self.preview_cache:
-            return self.preview_cache[key]
+               entry.is_link, entry.is_parent, self.show_hidden, entry.mode)
+        hit = self.preview_cache.get(key)
+        if hit is not None:
+            self.preview_cache.move_to_end(key)
+            return hit
         data = {"kind": "none"}
         if entry.is_parent:
             data = {"kind": "parent", "path": entry.path}
         elif entry.is_dir:
             items = []
             count = 0
+            scanned = 0
+            truncated = False
             try:
                 with os.scandir(entry.path) as it:
                     for item in it:
-                        if not self.show_hidden and item.name.startswith("."):
-                            continue
-                        count += 1
-                        if len(items) < 60:
-                            try:
-                                is_link = item.is_symlink()
-                                is_dir = item.is_dir(follow_symlinks=True)
-                            except OSError:
-                                is_link, is_dir = False, False
-                            items.append((item.name, is_dir, is_link))
+                        scanned += 1
+                        if self.show_hidden or not item.name.startswith("."):
+                            count += 1
+                            if len(items) < 60:
+                                try:
+                                    is_link = item.is_symlink()
+                                    is_dir = item.is_dir(follow_symlinks=True)
+                                except OSError:
+                                    is_link, is_dir = False, False
+                                items.append((item.name, is_dir, is_link))
+                        if scanned >= PREVIEW_SCAN_LIMIT:
+                            truncated = True
+                            break
                 items.sort(key=lambda x: (0 if x[1] else 1, x[0].casefold()))
             except OSError as exc:
                 data = {"kind": "error", "error": str(exc)}
             else:
-                data = {"kind": "dir", "count": count, "items": items[:40]}
+                data = {"kind": "dir", "count": count, "items": items[:40],
+                        "truncated": truncated}
         elif entry.is_link and not entry.is_dir:
             target = entry.link_target
             try:
@@ -681,26 +693,33 @@ class FileManager:
                 data = {"kind": "link", "target": target}
         else:
             try:
-                if entry.size > 4 * 1024 * 1024:
-                    data = {"kind": "large", "size": entry.size}
+                st = os.stat(entry.path)
+                if not stat.S_ISREG(st.st_mode):
+                    data = {"kind": "special"}
+                elif st.st_size > 4 * 1024 * 1024:
+                    data = {"kind": "large", "size": st.st_size}
                 else:
-                    with open(entry.path, "rb") as fh:
+                    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+                    fd = os.open(entry.path, flags)
+                    with os.fdopen(fd, "rb") as fh:
                         raw = fh.read(262144)
                     if b"\x00" in raw[:8192]:
                         hex_lines = []
                         for off in range(0, min(len(raw), 128), 8):
                             chunk = raw[off:off + 8]
                             hex_lines.append(f"{off:04x}  " + " ".join(f"{b:02x}" for b in chunk))
-                        data = {"kind": "binary", "lines": hex_lines, "size": entry.size}
+                        data = {"kind": "binary", "lines": hex_lines, "size": st.st_size}
                     else:
                         text = raw.decode("utf-8", errors="replace")
                         lines = []
                         for line in text.splitlines()[:200]:
-                            lines.append(line.replace("\t", "    ").replace("\r", ""))
-                        data = {"kind": "text", "lines": lines, "size": entry.size}
+                            lines.append(line.replace("\t", "    ").replace("\r", "")[:PREVIEW_LINE_CHARS])
+                        data = {"kind": "text", "lines": lines, "size": st.st_size}
             except OSError as exc:
                 data = {"kind": "error", "error": str(exc)}
         self.preview_cache[key] = data
+        while len(self.preview_cache) > PREVIEW_CACHE_SIZE:
+            self.preview_cache.popitem(last=False)
         return data
 
     # modal dialogs
@@ -1196,7 +1215,8 @@ class FileManager:
                            t.attr("green" if is_multi else "dim", bg, bold=is_multi))
                     tt.put(scr, ry, ix + 4, "▌" if cursor else " ",
                            t.attr("pink" if cursor and selected else ("dim" if cursor else "dim"), bg))
-                    icon, icon_role = icon_and_role(e.name, e.is_dir, e.is_parent, e.is_link)
+                    icon, icon_role = icon_and_role(e.name, e.is_dir, e.is_parent,
+                                                     e.is_link, e.mode)
                     tt.put(scr, ry, ix + 5, icon, t.attr(icon_role, bg))
                     name = e.name + ("@" if e.is_link and not e.is_parent else "")
                     nattr = t.attr("foreground" if not e.name.startswith(".") else "dim",
@@ -1287,6 +1307,8 @@ class FileManager:
                         kind_txt = "Symlink → " + (cur.link_target or "?")
                     elif cur.is_dir:
                         kind_txt = "Directory"
+                    elif cur.mode and not stat.S_ISREG(cur.mode):
+                        kind_txt = "Special file"
                     else:
                         ext = os.path.splitext(cur.name)[1].lower().lstrip(".")
                         kind_txt = (ext.upper() + " file") if ext else "File"
@@ -1295,7 +1317,8 @@ class FileManager:
                     row += 1
                     pdata = self.preview_data(cur)
                     if cur.is_dir and pdata.get("kind") == "dir":
-                        size_txt = f"size   {pdata.get('count', 0)} items"
+                        suffix = "+" if pdata.get("truncated") else ""
+                        size_txt = f"size   {pdata.get('count', 0)}{suffix} items"
                     else:
                         size_txt = f"size   {tt.hsize(cur.size, compact=False)}"
                     tt.put(scr, row, ix + 1, tt.fit(size_txt, iw - 2),
@@ -1338,6 +1361,10 @@ class FileManager:
                                 row += 1
                         elif kind == "large":
                             tt.put(scr, row, ix + 1, "Large file, preview skipped",
+                                   t.attr("dim", "surface"))
+                            row += 1
+                        elif kind == "special":
+                            tt.put(scr, row, ix + 1, "Not a regular file",
                                    t.attr("dim", "surface"))
                             row += 1
                         elif kind == "parent":

@@ -9,8 +9,8 @@ HELPER_DIR="$POLYBAR_DIR/helpers"
 
 mkdir -p "$BIN_DIR" "$LIB_DIR" "$HELPER_DIR"
 
-install -m 755 "$ROOT"/bin/* "$BIN_DIR"/
-install -m 644 "$ROOT"/lib/*.py "$LIB_DIR"/
+find "$ROOT/bin" -maxdepth 1 -type f -exec install -m 755 {} "$BIN_DIR"/ \;
+find "$ROOT/lib" -maxdepth 1 -type f -name '*.py' -exec install -m 644 {} "$LIB_DIR"/ \;
 
 for name in colors.json colors.ini; do
     if [ ! -e "$POLYBAR_DIR/$name" ]; then
@@ -20,29 +20,72 @@ for name in colors.json colors.ini; do
 done
 
 if command -v gcc >/dev/null 2>&1; then
-    if gcc -O2 -o "$HELPER_DIR/x11-above" "$ROOT/helpers/x11-above.c" -lX11; then
+    if gcc -O2 -o "$HELPER_DIR/x11-above" "$ROOT/helpers/x11-above.c" -lX11 2>/dev/null; then
         chmod 755 "$HELPER_DIR/x11-above"
         echo "Built x11-above helper"
     else
-        echo "Warning: could not build x11-above. Install libx11-dev or skip this helper." >&2
+        echo "Warning: could not build x11-above. Install libx11 headers or skip this helper." >&2
     fi
 else
     echo "Warning: gcc not found; skipping x11-above helper." >&2
 fi
 
-python3 - <<'PY'
-missing = []
+if ! command -v python3 >/dev/null 2>&1; then
+    echo "Error: python3 is required." >&2
+    exit 1
+fi
+
+if ! python3 - <<'PY'
+import sys
+
+failed = False
 try:
     import psutil  # noqa: F401
-except Exception:
-    missing.append("psutil")
+except Exception as exc:
+    print(f"Error: missing psutil ({exc})", file=sys.stderr)
+    failed = True
+
 try:
-    import gi  # noqa: F401
-except Exception:
-    missing.append("PyGObject (python3-gi)")
-if missing:
-    print("Warning: missing Python modules: " + ", ".join(missing))
+    import gi
+    gi.require_version("Gtk", "3.0")
+    gi.require_version("Vte", "2.91")
+    from gi.repository import Gtk, Vte  # noqa: F401
+except Exception as exc:
+    print(f"Error: missing PyGObject with GTK 3 and VTE 2.91 ({exc})", file=sys.stderr)
+    failed = True
+
+if failed:
+    sys.exit(1)
 PY
+then
+    echo "Install incomplete: install the required packages listed in README.md." >&2
+    exit 1
+fi
+
+missing_optional=""
+for tool in gio xdg-open ncdu ptyxis nvidia-smi nmcli xprop xfconf-query polybar-msg timedatectl; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+        missing_optional="${missing_optional:+$missing_optional, }$tool"
+    fi
+done
+
+has_clipboard=0
+for tool in xclip xsel wl-copy; do
+    if command -v "$tool" >/dev/null 2>&1; then
+        has_clipboard=1
+    fi
+done
+if [ "$has_clipboard" -eq 0 ]; then
+    missing_optional="${missing_optional:+$missing_optional, }clipboard (xclip/xsel/wl-copy)"
+fi
+
+if ! python3 -c 'import PIL' >/dev/null 2>&1; then
+    missing_optional="${missing_optional:+$missing_optional, }Pillow"
+fi
+
+if [ -n "$missing_optional" ]; then
+    echo "Note: optional packages not found: $missing_optional" >&2
+fi
 
 echo
 echo "Installed scripts to $BIN_DIR"
