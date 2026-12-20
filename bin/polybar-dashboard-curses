@@ -1,20 +1,28 @@
 #!/usr/bin/env python3
 """TUI dashboard for the Polybar TUI host."""
 import curses
-import datetime
 import getpass
 import json
 import os
+import queue
 import shutil
+import signal
 import socket
 import struct
 import subprocess
 import sys
+import threading
 import time
 
 os.environ.setdefault("ESCDELAY", "25")
 HOME = os.path.expanduser("~")
-sys.path.insert(0, os.path.join(HOME, ".local", "lib"))
+_HERE = os.path.dirname(os.path.realpath(__file__))
+for _lib in (os.path.join(HOME, ".local", "lib"),
+             os.path.join(os.path.dirname(_HERE), "lib")):
+    if _lib not in sys.path:
+        sys.path.insert(0, _lib)
+import tui_state as ts  # noqa: E402
+import tui_terminal as term  # noqa: E402
 import tui_theme as tt  # noqa: E402
 
 SOCKET = os.path.join(HOME, ".cache", "polybar-tui.sock")
@@ -43,7 +51,7 @@ ACTIONS = [
      "code": "wifi", "icon": "\uf1eb", "accent": "sky"},
     {"key": "C", "label": "Calendar", "desc": "clock & month view",
      "code": "calendar", "icon": "\uf073", "accent": "amber"},
-    {"key": "T", "label": "Terminal", "desc": "new ptyxis window",
+    {"key": "T", "label": "Terminal", "desc": "new terminal window",
      "code": "terminal", "icon": "\uf120", "accent": "green"},
     {"key": "D", "label": "Disk analyzer", "desc": "ncdu on home folder",
      "code": "ncdu", "icon": "\uf0a0", "accent": "orange"},
@@ -104,11 +112,23 @@ class Dashboard:
         self.host = socket.gethostname()
         self.places = self.load_places()
         self.actions = ACTIONS
-        self.focus = "storage"
+        saved = ts.load("dashboard")
+        self.focus = saved.get("focus") if saved.get("focus") in (
+            "storage", "places", "actions") else "storage"
         self.idx = {"storage": 0, "places": 0, "actions": 0}
+        saved_idx = saved.get("idx")
+        if isinstance(saved_idx, dict):
+            for key in ("storage", "places", "actions"):
+                value = saved_idx.get(key)
+                if isinstance(value, int) and value >= 0:
+                    self.idx[key] = value
+        self.idx["places"] = min(self.idx["places"], max(0, len(self.places) - 1))
+        self.idx["actions"] = min(self.idx["actions"], max(0, len(self.actions) - 1))
         self.place_row_scroll = 0
-        self.mounts = tt.disk_mounts()
+        self.mounts = []
+        self.mounts_loaded = False
         self.gpus = []
+        self.gpu_available = None
         self.cpu = 0.0
         self.mem = None
         self.swap = None
@@ -119,20 +139,27 @@ class Dashboard:
         self.ip = ""
         self.ssid = ""
         self.gateway = ""
+        self.sync_running = False
         self.running = True
         self.message = ""
         self.hits = {"mounts": [], "places": [], "actions": [], "cards": {}}
         self.last_click = (0.0, -1, -1)
         self.last_gpu = 0.0
         self.last_net = 0.0
+        self.last_disk = 0.0
+        self.bg_busy = set()
+        self.bg_results = queue.Queue()
+        self._saved_state = None
+        self._last_state_save = 0.0
         if psutil is not None:
             try:
                 psutil.cpu_percent(None)
             except Exception:
                 pass
         self.refresh_general()
-        self.refresh_gpu()
-        self.refresh_net()
+        self._start_bg("gpu", self._collect_gpu)
+        self._start_bg("net", self._collect_net)
+        self._start_bg("mounts", self._collect_mounts)
 
     # data
     def load_places(self):
@@ -166,6 +193,7 @@ class Dashboard:
         return placed
 
     def refresh_general(self):
+        self.sync_running = tt.wallpaper_watcher_running()
         if psutil is None:
             return
         try:
@@ -184,11 +212,9 @@ class Dashboard:
         except Exception:
             self.cpu_temp = None
 
-    def refresh_gpu(self):
-        self.last_gpu = time.monotonic()
+    def _collect_gpu(self):
         if not shutil.which("nvidia-smi"):
-            self.gpus = []
-            return
+            return "missing"
         try:
             res = subprocess.run(
                 ["nvidia-smi",
@@ -211,12 +237,12 @@ class Dashboard:
                     })
                 except ValueError:
                     continue
-            self.gpus = gpus
+            return gpus
         except Exception:
-            self.gpus = []
+            return []
 
-    def refresh_disk(self):
-        self.mounts = tt.disk_mounts()
+    def _collect_mounts(self):
+        return tt.disk_mounts()
 
     def _gateway(self):
         try:
@@ -230,10 +256,9 @@ class Dashboard:
             pass
         return ""
 
-    def refresh_net(self):
-        self.last_net = time.monotonic()
-        self.iface, self.ip = tt.local_ipv4()
-        self.gateway = self._gateway()
+    def _collect_net(self):
+        iface, ip = tt.local_ipv4()
+        gateway = self._gateway()
         ssid = ""
         if shutil.which("nmcli"):
             try:
@@ -246,7 +271,76 @@ class Dashboard:
                         break
             except Exception:
                 pass
-        self.ssid = ssid
+        return {"iface": iface, "ip": ip, "gateway": gateway, "ssid": ssid}
+
+    def _start_bg(self, key, fn):
+        if key in self.bg_busy:
+            return False
+        self.bg_busy.add(key)
+
+        def work():
+            try:
+                result = fn()
+            except Exception:
+                result = None
+            self.bg_results.put((key, result))
+
+        threading.Thread(target=work, daemon=True).start()
+        return True
+
+    def _poll_bg(self):
+        changed = False
+        while True:
+            try:
+                key, result = self.bg_results.get_nowait()
+            except queue.Empty:
+                break
+            self.bg_busy.discard(key)
+            changed = True
+            if self.message.startswith("Refreshing"):
+                self.message = ""
+            if key == "gpu":
+                self.last_gpu = time.monotonic()
+                if result == "missing":
+                    self.gpu_available = False
+                    self.gpus = []
+                elif isinstance(result, list):
+                    self.gpu_available = True
+                    self.gpus = result
+            elif key == "net":
+                self.last_net = time.monotonic()
+                if isinstance(result, dict):
+                    self.iface = result.get("iface", "")
+                    self.ip = result.get("ip", "")
+                    self.gateway = result.get("gateway", "")
+                    self.ssid = result.get("ssid", "")
+            elif key == "mounts":
+                self.last_disk = time.monotonic()
+                self.mounts_loaded = True
+                self.mounts = result if isinstance(result, list) else []
+                if self.mounts:
+                    self.idx["storage"] = min(self.idx["storage"],
+                                             min(len(self.mounts), 4) - 1)
+                else:
+                    self.idx["storage"] = 0
+        return changed
+
+    def state_snapshot(self):
+        return {
+            "focus": self.focus,
+            "idx": dict(self.idx),
+        }
+
+    def _maybe_save_state(self):
+        snap = self.state_snapshot()
+        if snap == self._saved_state:
+            return
+        now = time.monotonic()
+        if now - self._last_state_save < 0.15:
+            return
+        if ts.save("dashboard", snap):
+            self._saved_state = snap
+            self._last_state_save = now
 
     # drawing helpers
     def bar(self, scr, y, x, width, pct, bg="surface", accent=None):
@@ -285,7 +379,7 @@ class Dashboard:
         tt.put(scr, 1, 1, tt.fit(info, max(10, w - 38)), t.attr("foreground-alt"))
         swatch_roles = ["pink", "rose", "orange", "amber", "green", "sky", "blue", "violet"]
         sw_width = len(swatch_roles) * 2 + 8
-        if w - sw_width > len(info) + 4:
+        if w - sw_width > tt.display_width(info) + 4:
             sx = w - sw_width - 1
             tt.put(scr, 1, sx, "palette ", t.attr("dim"))
             sx += 8
@@ -308,9 +402,12 @@ class Dashboard:
 
         # left column: storage
         mounts = self.mounts[:4]
-        mount_label = f"{len(mounts)} mount{'s' if len(mounts) != 1 else ''}"
-        if len(self.mounts) > len(mounts):
-            mount_label += f" (+{len(self.mounts) - len(mounts)})"
+        if not self.mounts_loaded:
+            mount_label = "loading..."
+        else:
+            mount_label = f"{len(mounts)} mount{'s' if len(mounts) != 1 else ''}"
+            if len(self.mounts) > len(mounts):
+                mount_label += f" (+{len(self.mounts) - len(mounts)})"
         if not mounts:
             storage_h = 5
         else:
@@ -323,7 +420,9 @@ class Dashboard:
         if inner:
             ix, iy, iw, ih = inner
             if not mounts:
-                tt.put(scr, iy, ix + 1, "No mounted filesystems found", t.attr("dim", "surface"))
+                msg = ("Loading mounts..." if not self.mounts_loaded
+                       else "No mounted filesystems found")
+                tt.put(scr, iy, ix + 1, tt.fit(msg, iw - 2), t.attr("dim", "surface"))
             for mi, m in enumerate(mounts):
                 if 2 + mi * 3 > ih:
                     break
@@ -407,34 +506,59 @@ class Dashboard:
                                  title_right="from wallpaper")
             if inner:
                 ix, iy, iw, ih = inner
-                intro = "Colors generated from the wallpaper and shared by bar, panel and Files"
-                tt.put(scr, iy, ix + 1, tt.fit(intro, iw - 2), t.attr("dim", "surface"))
-                pcols = 2 if iw >= 48 else 1
-                cell_w = (iw - 1) // pcols
+                compact = ih <= 6 and iw >= 66
+                pcols = 3 if compact else (2 if iw >= 48 else 1)
+                swatch_rows = (len(ROLE_SWATCHES) + pcols - 1) // pcols
+                show_intro = ih >= swatch_rows + 3
+                capacity = ih - swatch_rows - (1 if show_intro else 0)
+                footer_rows = max(0, min(2, capacity))
+                start_row = 1 if show_intro else 0
+                if show_intro:
+                    intro = "Colors generated from the wallpaper and shared by bar, panel and Files"
+                    tt.put(scr, iy, ix + 1, tt.fit(intro, iw - 2),
+                           t.attr("dim", "surface"))
+                cell_w = ((iw - (pcols - 1)) // pcols) if pcols > 1 else iw
+                max_row = ih - footer_rows
                 for si, (role, label) in enumerate(ROLE_SWATCHES):
-                    sr = 1 + si // pcols
+                    sr = start_row + si // pcols
                     sc = si % pcols
-                    if sr >= ih:
+                    if sr >= max_row:
                         break
                     sx = ix + sc * cell_w
                     sy = iy + sr
-                    tt.put(scr, sy, sx, "████", t.attr(role, "surface"))
-                    tt.put(scr, sy, sx + 5, tt.fit(label, 9), t.attr("foreground-alt", "surface"))
-                    tt.put(scr, sy, sx + 15, t.roles.get(role, ""), t.attr("dim", "surface"))
-                if ih >= 8:
+                    if compact:
+                        tt.put(scr, sy, sx, "██", t.attr(role, "surface"))
+                        tt.put(scr, sy, sx + 3, tt.fit(label, 8),
+                               t.attr("foreground-alt", "surface"))
+                        tt.put(scr, sy, sx + 12, tt.fit(t.roles.get(role, ""), 7),
+                               t.attr("dim", "surface"))
+                    else:
+                        tt.put(scr, sy, sx, "████", t.attr(role, "surface"))
+                        tt.put(scr, sy, sx + 5, tt.fit(label, 9),
+                               t.attr("foreground-alt", "surface"))
+                        tt.put(scr, sy, sx + 15, tt.fit(t.roles.get(role, ""), 7),
+                               t.attr("dim", "surface"))
+                if footer_rows:
                     src = "source  ~/.config/polybar/colors.json"
-                    sync = "sync    automatic with wallpaper"
-                    tt.put(scr, iy + ih - 2, ix + 1, tt.fit(src, iw - 2),
-                           t.attr("dim", "surface"))
-                    tt.put(scr, iy + ih - 1, ix + 1, tt.fit(sync, iw - 2),
-                           t.attr("dim", "surface"))
+                    sync = ("sync    automatic with wallpaper" if self.sync_running
+                            else "sync    watcher off · run polybar-wallpaper-theme")
+                    footers = [src, sync] if footer_rows == 2 else [sync]
+                    for fi, text in enumerate(footers):
+                        tt.put(scr, iy + ih - footer_rows + fi, ix + 1,
+                               tt.fit(text, iw - 2), t.attr("dim", "surface"))
 
-        # right column: system
+        # right column: actions at the bottom, system and network above
+        actions_h = min(len(self.actions) + 2, max(4, main_h - 4))
+        actions_y = main_y + main_h - actions_h
+        avail = main_h - actions_h - gap
         n_gpu = len(self.gpus)
-        system_h = max(8, 8 + n_gpu)
+        max_system_h = max(5, avail - gap - 7)
+        desired_rows = 3 + n_gpu + 2
+        system_h = max(5, min(desired_rows + 2, max_system_h))
         inner = tt.draw_card(scr, t, main_y, x_r, system_h, right_w,
                              "SYSTEM", accent="orange",
                              title_right="live" if psutil is not None else "n/a")
+        self.hits["cards"]["system"] = (main_y, x_r, system_h, right_w)
         if inner:
             ix, iy, iw, ih = inner
             mem_pct = int(round(self.mem.percent)) if self.mem is not None else 0
@@ -454,44 +578,57 @@ class Dashboard:
                        t.attr("dim", "surface"))
 
             temp_txt = f"{self.cpu_temp}°C" if self.cpu_temp is not None else "n/a"
-            metric_row(iy, "CPU", self.cpu, temp_txt)
             if self.mem is not None:
                 mem_detail = f"{self.mem.used / 1024 ** 3:.1f}/{self.mem.total / 1024 ** 3:.1f}G"
             else:
                 mem_detail = ""
-            metric_row(iy + 1, "RAM", mem_pct, mem_detail)
             if self.swap is not None and self.swap.total:
                 swap_detail = f"{self.swap.used / 1024 ** 3:.1f}/{self.swap.total / 1024 ** 3:.1f}G"
             else:
                 swap_detail = "n/a"
-            metric_row(iy + 2, "SWAP", swap_pct, swap_detail)
-
-            for gi, g in enumerate(self.gpus):
-                gy = iy + 4 + gi
-                if gy >= iy + ih - 1:
-                    break
+            specs = [
+                ("metric", "CPU", self.cpu, temp_txt, None),
+                ("metric", "RAM", mem_pct, mem_detail, None),
+                ("metric", "SWAP", swap_pct, swap_detail, None),
+            ]
+            for g in self.gpus:
                 power = ""
                 try:
                     power = f" {float(g['power']):.0f}W"
                 except (TypeError, ValueError):
                     pass
-                metric_row(gy, f"GPU{g['idx']}", g["util"],
-                           f"{g['temp']}°C{power}", accent=pct_role(g["util"]))
+                specs.append(("metric", f"GPU{g['idx']}", g["util"],
+                              f"{g['temp']}°C{power}", pct_role(g["util"])))
+            footer_specs = [
+                ("text", f"load {self.load[0]:.2f} {self.load[1]:.2f} {self.load[2]:.2f}"),
+                ("text", f"uptime {fmt_uptime(self.uptime)}"),
+            ]
+            if len(specs) <= ih:
+                visible = list(specs)
+                for item in footer_specs:
+                    if len(visible) < ih:
+                        visible.append(item)
+            else:
+                base = specs[:3]
+                gpu_specs = specs[3:]
+                room = max(0, ih - len(base))
+                if len(gpu_specs) > room and room > 0:
+                    shown = gpu_specs[:room - 1]
+                    hidden = len(gpu_specs) - len(shown)
+                    note = ("text", f"+{hidden} more GPU{'s' if hidden != 1 else ''}")
+                    visible = (base + shown + [note])[:ih]
+                else:
+                    visible = (base + gpu_specs[:room])[:ih]
+            for row_i, spec in enumerate(visible):
+                ry = iy + row_i
+                if spec[0] == "metric":
+                    _, label, pct, detail, accent = spec
+                    metric_row(ry, label, pct, detail, accent=accent)
+                else:
+                    tt.put(scr, ry, ix + 1, tt.fit(spec[1], iw - 2),
+                           t.attr("foreground-alt", "surface"))
 
-            load_y = iy + 4 + len(self.gpus)
-            if load_y < iy + ih:
-                load_txt = f"load {self.load[0]:.2f} {self.load[1]:.2f} {self.load[2]:.2f}"
-                tt.put(scr, load_y, ix + 1, tt.fit(load_txt, iw - 2),
-                       t.attr("foreground-alt", "surface"))
-            if load_y + 1 < iy + ih:
-                up_txt = f"uptime {fmt_uptime(self.uptime)}"
-                tt.put(scr, load_y + 1, ix + 1, tt.fit(up_txt, iw - 2),
-                       t.attr("dim", "surface"))
-
-        # right column: actions (bottom) + network (middle)
-        actions_h = len(self.actions) + 2
-        actions_h = min(actions_h, max(4, main_h - system_h - 6))
-        actions_y = main_y + main_h - actions_h
+        # right column: network fills the space above actions
         net_y = main_y + system_h + gap
         net_h = actions_y - gap - net_y
         if net_h >= 5:
@@ -546,7 +683,7 @@ class Dashboard:
             msg = self.message
             msg_attr = t.attr("amber", bold=True)
         else:
-            msg = "click a card or press a key  ·  stats refresh every second"
+            msg = "click a card or press a key  ·  stats update in background"
             msg_attr = t.attr("foreground-alt")
         tt.put(scr, h - 1, 1, tt.fit(msg, w - 2), msg_attr)
         scr.refresh()
@@ -559,13 +696,11 @@ class Dashboard:
             self.running = False
             return
         self.message = "Panel host is not responding. Launch Files from the bar."
-        try:
-            subprocess.Popen(["ptyxis", "--", FILES_BIN, path],
-                             start_new_session=True, stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL)
-            self.running = False
-        except Exception as exc:
-            self.message = f"Could not open Files: {exc}"
+        err = term.launch_terminal([FILES_BIN, path])
+        if err:
+            self.message = f"Could not open Files: {err}"
+            return
+        self.running = False
 
     def toggle_kind(self, kind):
         if send_host_line(f"toggle {kind}"):
@@ -581,23 +716,21 @@ class Dashboard:
         if code == "files":
             self.open_files(HOME)
         elif code in ("apps", "wifi", "calendar"):
+            if code == "wifi" and not shutil.which("nmtui"):
+                self.message = "nmtui is not installed"
+                return
             self.toggle_kind(code)
         elif code == "terminal":
-            try:
-                subprocess.Popen(["ptyxis"], start_new_session=True,
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            except Exception as exc:
-                self.message = f"Could not open terminal: {exc}"
+            err = term.launch_terminal([])
+            if err:
+                self.message = f"Could not open terminal: {err}"
                 return
             send_host_line("toggle dashboard")
             self.running = False
         elif code == "ncdu":
-            try:
-                subprocess.Popen(["ptyxis", "--", "ncdu", HOME],
-                                 start_new_session=True,
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            except Exception as exc:
-                self.message = f"Could not start ncdu: {exc}"
+            err = term.launch_terminal(["ncdu", HOME])
+            if err:
+                self.message = f"Could not start ncdu: {err}"
                 return
             send_host_line("toggle dashboard")
             self.running = False
@@ -691,7 +824,10 @@ class Dashboard:
     def run(self, scr):
         self.theme.init()
         scr.bkgd(" ", self.theme.attr("foreground", "background"))
-        curses.curs_set(0)
+        try:
+            curses.curs_set(0)
+        except curses.error:
+            pass
         scr.keypad(True)
         scr.timeout(500)
         try:
@@ -699,72 +835,99 @@ class Dashboard:
             curses.mouseinterval(120)
         except curses.error:
             pass
-        last_disk = time.monotonic()
         last_gen = time.monotonic()
-        while self.running:
-            now = time.monotonic()
-            if now - last_gen >= 1.0:
-                self.refresh_general()
-                last_gen = now
-            if now - self.last_gpu >= 3.0:
-                self.refresh_gpu()
-            if now - self.last_net >= 12.0:
-                self.refresh_net()
-            if now - last_disk >= 5.0:
-                self.refresh_disk()
-                last_disk = now
-            self.draw(scr)
-            next_due = min(last_gen + 1.0, self.last_gpu + 3.0,
-                           self.last_net + 12.0, last_disk + 5.0)
-            delay = max(0.05, next_due - time.monotonic())
-            scr.timeout(max(50, int(delay * 1000)))
-            try:
-                ch = scr.getch()
-            except KeyboardInterrupt:
-                break
-            if ch == -1:
-                continue
-            if ch == curses.KEY_MOUSE:
-                self.handle_mouse()
-            elif ch == curses.KEY_RESIZE:
-                continue
-            elif ch in (curses.KEY_UP, ord("k")):
-                self.move_focus(-1)
-            elif ch in (curses.KEY_DOWN, ord("j")):
-                self.move_focus(1)
-            elif ch in (9, curses.KEY_BTAB):
-                self.cycle_focus(-1 if ch == curses.KEY_BTAB else 1)
-            elif ch in (10, 13, curses.KEY_ENTER, curses.KEY_RIGHT):
-                self.activate_focus()
-            elif ch in (ord("r"), curses.KEY_F5):
-                self.refresh_general()
-                self.refresh_gpu()
-                self.refresh_net()
-                self.refresh_disk()
-                self.places = self.load_places()
-                self.message = "Refreshed storage, system and network stats."
-            elif 49 <= ch <= 57:  # 1..4 visible mounts
-                mi = ch - 49
-                if mi < min(len(self.mounts), 4):
-                    self.focus = "storage"
-                    self.idx["storage"] = mi
-                    self.activate_storage()
-            elif ch in (ord("f"), ord("F")):
-                self.open_files(HOME)
-            elif ch in (ord("a"), ord("A")):
-                self.toggle_kind("apps")
-            elif ch in (ord("w"), ord("W")):
-                self.toggle_kind("wifi")
-            elif ch in (ord("c"), ord("C")):
-                self.toggle_kind("calendar")
-            elif ch in (ord("t"), ord("T")):
-                self.idx["actions"] = 4
-                self.activate_action(4)
-            elif ch in (ord("d"), ord("D")):
-                self.idx["actions"] = 5
-                self.activate_action(5)
-            elif ch in (ord("q"), ord("Q"), 27, 3):
-                self.running = False
+        dirty = True
+        try:
+            while self.running:
+                if self._poll_bg():
+                    dirty = True
+                now = time.monotonic()
+                if now - last_gen >= 1.0:
+                    self.refresh_general()
+                    last_gen = now
+                    dirty = True
+                if self.gpu_available is not False and now - self.last_gpu >= 3.0:
+                    self._start_bg("gpu", self._collect_gpu)
+                if now - self.last_net >= 12.0:
+                    self._start_bg("net", self._collect_net)
+                if now - self.last_disk >= 5.0:
+                    self._start_bg("mounts", self._collect_mounts)
+                if dirty:
+                    self.draw(scr)
+                    dirty = False
+                self._maybe_save_state()
+                if self.bg_busy:
+                    delay = 0.05
+                else:
+                    next_due = min(
+                        last_gen + 1.0,
+                        self.last_gpu + 3.0 if self.gpu_available is not False else 1e9,
+                        self.last_net + 12.0,
+                        self.last_disk + 5.0,
+                    )
+                    delay = max(0.05, next_due - time.monotonic())
+                scr.timeout(max(50, int(delay * 1000)))
+                try:
+                    ch = scr.getch()
+                except KeyboardInterrupt:
+                    break
+                if ch == -1:
+                    continue
+                if ch == curses.KEY_RESIZE:
+                    dirty = True
+                    continue
+                h, w = scr.getmaxyx()
+                if h < 31 or w < 102:
+                    if ch in (ord("q"), ord("Q"), 27, 3):
+                        self.running = False
+                    continue
+                dirty = True
+                if ch == curses.KEY_MOUSE:
+                    self.handle_mouse()
+                elif ch in (curses.KEY_UP, ord("k")):
+                    self.move_focus(-1)
+                elif ch in (curses.KEY_DOWN, ord("j")):
+                    self.move_focus(1)
+                elif ch in (9, curses.KEY_BTAB):
+                    self.cycle_focus(-1 if ch == curses.KEY_BTAB else 1)
+                elif ch in (10, 13, curses.KEY_ENTER, curses.KEY_RIGHT):
+                    self.activate_focus()
+                elif ch in (ord("r"), curses.KEY_F5):
+                    self.refresh_general()
+                    self.last_gpu = 0.0
+                    self.last_net = 0.0
+                    self.last_disk = 0.0
+                    self.places = self.load_places()
+                    self.idx["places"] = min(self.idx["places"],
+                                             max(0, len(self.places) - 1))
+                    self.message = "Refreshing storage, system and network stats..."
+                elif 49 <= ch <= 57:  # 1..4 visible mounts
+                    mi = ch - 49
+                    if mi < min(len(self.mounts), 4):
+                        self.focus = "storage"
+                        self.idx["storage"] = mi
+                        self.activate_storage()
+                elif ch in (ord("f"), ord("F")):
+                    self.open_files(HOME)
+                elif ch in (ord("a"), ord("A")):
+                    self.toggle_kind("apps")
+                elif ch in (ord("w"), ord("W")):
+                    if not shutil.which("nmtui"):
+                        self.message = "nmtui is not installed"
+                        continue
+                    self.toggle_kind("wifi")
+                elif ch in (ord("c"), ord("C")):
+                    self.toggle_kind("calendar")
+                elif ch in (ord("t"), ord("T")):
+                    self.idx["actions"] = 4
+                    self.activate_action(4)
+                elif ch in (ord("d"), ord("D")):
+                    self.idx["actions"] = 5
+                    self.activate_action(5)
+                elif ch in (ord("q"), ord("Q"), 27, 3):
+                    self.running = False
+        finally:
+            ts.save("dashboard", self.state_snapshot())
 
 
 def main(scr):
@@ -773,6 +936,7 @@ def main(scr):
 
 
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, lambda *_a: sys.exit(0))
     try:
         curses.wrapper(main)
     except KeyboardInterrupt:

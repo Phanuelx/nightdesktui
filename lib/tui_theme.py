@@ -3,6 +3,7 @@ import curses
 import json
 import os
 import shutil
+import unicodedata
 
 HOME = os.path.expanduser("~")
 COLORS_JSON = os.path.join(HOME, ".config", "polybar", "colors.json")
@@ -197,6 +198,49 @@ class Theme:
         return a
 
 
+def clean_text(text):
+    """Replace control characters so a name cannot break the TUI layout."""
+    out = []
+    for ch in str(text):
+        code = ord(ch)
+        if ch == "\t":
+            out.append(" ")
+        elif code < 32 or 127 <= code < 160:
+            out.append("?")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def char_width(ch):
+    if unicodedata.combining(ch):
+        return 0
+    if unicodedata.category(ch) in ("Mn", "Me", "Cf"):
+        return 0
+    if unicodedata.east_asian_width(ch) in ("W", "F"):
+        return 2
+    return 1
+
+
+def display_width(text):
+    return sum(char_width(ch) for ch in clean_text(text))
+
+
+def clip(text, width):
+    """Cut text to at most width terminal cells."""
+    if width <= 0:
+        return ""
+    out = []
+    used = 0
+    for ch in clean_text(text):
+        cw = char_width(ch)
+        if used + cw > width:
+            break
+        out.append(ch)
+        used += cw
+    return "".join(out)
+
+
 def put(scr, y, x, text, attr=0, max_w=None):
     if not text:
         return
@@ -209,20 +253,23 @@ def put(scr, y, x, text, attr=0, max_w=None):
             limit = min(limit, max_w)
         if limit <= 0:
             return
-        scr.addnstr(y, x, str(text), limit, attr)
+        text = clip(str(text), limit)
+        if text:
+            scr.addnstr(y, x, text, len(text), attr)
     except curses.error:
         pass
 
 
 def fit(text, width, ellipsis="..."):
-    text = str(text)
+    text = clean_text(text)
     if width <= 0:
         return ""
-    if len(text) <= width:
+    if display_width(text) <= width:
         return text
-    if width <= len(ellipsis):
-        return ellipsis[:width]
-    return text[:width - len(ellipsis)] + ellipsis
+    ew = display_width(ellipsis)
+    if width <= ew:
+        return clip(ellipsis, width)
+    return clip(text, width - ew) + ellipsis
 
 
 def fit_path(path, width, home=HOME):
@@ -230,6 +277,60 @@ def fit_path(path, width, home=HOME):
     if home and (shown == home or shown.startswith(home + os.sep)):
         shown = "~" + shown[len(home):]
     return fit(shown, width)
+
+
+def get_key(scr):
+    """Read a key with get_wch and normalize control/special keys to ints."""
+    try:
+        ch = scr.get_wch()
+    except curses.error:
+        return None
+    except KeyboardInterrupt:
+        return 3
+    if isinstance(ch, str):
+        if ch == "\x1b":
+            return 27
+        if ch in ("\n", "\r"):
+            return 10
+        if ch == "\x7f":
+            return 127
+        if ch == "\t":
+            return 9
+        if ch == "\x03":
+            return 3
+        return ch
+    return ch
+
+
+def read_pid_file(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return int(fh.read().strip())
+    except Exception:
+        return 0
+
+
+def pid_matches(pid, needle):
+    if pid <= 1:
+        return False
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as fh:
+            args = [a.decode("utf-8", "ignore") for a in fh.read().split(b"\0") if a]
+    except OSError:
+        return False
+    if not args:
+        return False
+    exe = os.path.basename(args[0])
+    if exe == needle:
+        return True
+    if exe.startswith("python") and len(args) > 1:
+        return os.path.basename(args[1]) == needle
+    return False
+
+
+def wallpaper_watcher_running():
+    pid = read_pid_file(os.path.join(HOME, ".cache", "polybar-wallpaper-theme.lock"))
+    return pid_matches(pid, "polybar-wallpaper-theme")
 
 
 def fill_line(scr, y, x, width, attr):
@@ -253,13 +354,13 @@ def draw_card(scr, theme, y, x, h, w, title, accent="pink",
     tmax = max(1, w - 7)
     ttext = fit(title, tmax)
     put(scr, y, x + 3, ttext, theme.attr(accent, bg, bold=True))
-    tx = x + 3 + len(ttext)
+    tx = x + 3 + display_width(ttext)
     put(scr, y, tx, " ", fill)
     tx += 1
     right_text = ""
     if title_right:
-        right_text = fit(title_right, max(0, w - 8 - len(ttext)))
-        rx = x + w - 2 - len(right_text)
+        right_text = fit(title_right, max(0, w - 8 - display_width(ttext)))
+        rx = x + w - 2 - display_width(right_text)
         if right_text and rx > tx:
             put(scr, y, rx, right_text, theme.attr("dim", bg))
             tx_end = rx - 1

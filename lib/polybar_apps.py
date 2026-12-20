@@ -5,6 +5,8 @@ import re
 import shlex
 import subprocess
 
+import tui_terminal as term
+
 HOME = os.path.expanduser("~")
 
 PINNED = {
@@ -144,7 +146,7 @@ def launch_app(app):
     if not args:
         return "empty command"
     if app["terminal"]:
-        args = ["ptyxis", "--"] + args
+        return term.launch_terminal(args)
     try:
         subprocess.Popen(args, start_new_session=True,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

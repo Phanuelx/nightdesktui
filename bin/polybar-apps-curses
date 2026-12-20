@@ -4,13 +4,20 @@ import curses
 import getpass
 import locale
 import os
+import signal
 import socket
 import sys
+import time
 
 os.environ.setdefault("ESCDELAY", "50")
-
-sys.path.insert(0, os.path.expanduser("~/.local/lib"))
+_HERE = os.path.dirname(os.path.realpath(__file__))
+for _lib in (os.path.join(os.path.expanduser("~"), ".local", "lib"),
+             os.path.join(os.path.dirname(_HERE), "lib")):
+    if _lib not in sys.path:
+        sys.path.insert(0, _lib)
 import polybar_apps as pa  # noqa: E402
+import tui_state as ts  # noqa: E402
+import tui_theme as tt  # noqa: E402
 
 PAIR_WHITE = 1
 PAIR_PINK = 2
@@ -23,6 +30,13 @@ PAIR_BG = 8
 
 
 def init_colors():
+    try:
+        _init_colors()
+    except (curses.error, ValueError):
+        pass
+
+
+def _init_colors():
     curses.start_color()
     try:
         curses.use_default_colors()
@@ -56,9 +70,12 @@ def put(scr, y, x, text, attr=0, limit=None):
         h, w = scr.getmaxyx()
         if y < 0 or y >= h or x < 0 or x >= w:
             return
+        width = max(0, w - x)
         if limit is not None:
-            text = text[:max(0, limit)]
-        scr.addnstr(y, x, text, max(0, w - x), attr)
+            width = min(width, max(0, limit))
+        text = tt.clip(str(text), width)
+        if text:
+            scr.addnstr(y, x, text, len(text), attr)
     except curses.error:
         pass
 
@@ -82,7 +99,42 @@ class Launcher:
         self.host = socket.gethostname()
         self.user = getpass.getuser()
         self.message = ""
+        saved = ts.load("apps")
+        labels = [label for label, _ in self.categories]
+        if saved.get("category") in labels:
+            self.category = saved["category"]
+        if isinstance(saved.get("query"), str):
+            self.query = saved["query"][:80]
+        restore_id = saved.get("selected_id") if isinstance(saved.get("selected_id"), str) else None
         self.refresh()
+        if restore_id:
+            for i, app in enumerate(self.filtered):
+                if app["id"] == restore_id:
+                    self.selected = i
+                    break
+        self._saved_state = None
+        self._last_state_save = 0.0
+
+    def state_snapshot(self):
+        selected_id = None
+        if self.filtered and 0 <= self.selected < len(self.filtered):
+            selected_id = self.filtered[self.selected]["id"]
+        return {
+            "category": self.category,
+            "query": self.query,
+            "selected_id": selected_id,
+        }
+
+    def _maybe_save_state(self, force=False):
+        snap = self.state_snapshot()
+        if not force and snap == self._saved_state:
+            return
+        now = time.monotonic()
+        if not force and now - self._last_state_save < 0.15:
+            return
+        if ts.save("apps", snap):
+            self._saved_state = snap
+            self._last_state_save = now
 
     def refresh(self):
         self.message = ""
@@ -133,15 +185,15 @@ class Launcher:
         put(scr, 0, 1, "\uf17c", cp(PAIR_GREEN, curses.A_BOLD))
         put(scr, 0, 3, "Applications", cp(PAIR_PINK, curses.A_BOLD))
         identity = f"{self.user}@{self.host}"
-        put(scr, 0, max(1, w - len(identity) - 1), identity, cp(PAIR_DIM))
+        put(scr, 0, max(1, w - tt.display_width(identity) - 1), identity, cp(PAIR_DIM))
         put(scr, 1, 0, "─" * w, cp(PAIR_DIM))
 
         # Search line.
         put(scr, 2, 1, "/", cp(PAIR_PINK, curses.A_BOLD))
         prompt_x = 3
         if self.query:
-            put(scr, 2, prompt_x, self.query, cp(PAIR_WHITE))
-            cursor_x = prompt_x + len(self.query)
+            put(scr, 2, prompt_x, self.query, cp(PAIR_WHITE), w - prompt_x - 2)
+            cursor_x = prompt_x + tt.display_width(self.query)
             if cursor_x < w - 1:
                 put(scr, 2, cursor_x, "█", cp(PAIR_PINK))
         else:
@@ -189,19 +241,21 @@ class Launcher:
                 selected = (self.scroll + row) == self.selected
                 name = app["name"]
                 desc = app["comment"] or app["generic"]
-                line = f" {name}"
-                if desc:
-                    line += f"  ·  {desc}"
+                name_text = f" {name}"
+                desc_text = f"  ·  {desc}" if desc else ""
                 if selected:
                     put(scr, y, list_x, " " * list_w, cp(PAIR_SEL))
-                    put(scr, y, list_x, line, cp(PAIR_SEL, curses.A_BOLD), list_w)
+                    put(scr, y, list_x, tt.fit(name_text + desc_text, list_w),
+                        cp(PAIR_SEL, curses.A_BOLD), list_w)
                 else:
-                    put(scr, y, list_x, f" {name}", cp(PAIR_WHITE, curses.A_BOLD), list_w)
-                    if desc:
-                        name_len = len(name) + 2
+                    put(scr, y, list_x, tt.fit(name_text, list_w),
+                        cp(PAIR_WHITE, curses.A_BOLD), list_w)
+                    if desc_text:
+                        name_len = tt.display_width(name_text)
                         if name_len < list_w:
                             put(scr, y, list_x + name_len,
-                                f"  ·  {desc}", cp(PAIR_DIM), list_w - name_len)
+                                tt.fit(desc_text, list_w - name_len),
+                                cp(PAIR_DIM), list_w - name_len)
 
         # Footer.
         put(scr, footer_sep, 0, "─" * w, cp(PAIR_DIM))
@@ -217,77 +271,90 @@ class Launcher:
     def run(self, scr):
         init_colors()
         scr.bkgd(" ", cp(PAIR_BG))
-        curses.curs_set(0)
+        try:
+            curses.curs_set(0)
+        except curses.error:
+            pass
         scr.keypad(True)
-        while True:
-            self.draw(scr)
-            h, w = scr.getmaxyx()
-            ch = scr.getch()
-            if ch == -1:
-                continue
-            if h < 14 or w < 54:
-                if ch in (27, 3):
-                    return
-                continue
+        try:
+            while True:
+                self.draw(scr)
+                self._maybe_save_state()
+                try:
+                    ch = tt.get_key(scr)
+                except KeyboardInterrupt:
+                    break
+                if ch is None:
+                    continue
+                if ch == curses.KEY_RESIZE:
+                    continue
+                h, w = scr.getmaxyx()
+                if h < 14 or w < 54:
+                    if ch in (27, 3) or (isinstance(ch, str) and ch in ("q", "Q")):
+                        return
+                    continue
 
-            if ch in (curses.KEY_UP,):
-                if self.filtered:
-                    self.selected = max(0, self.selected - 1)
-            elif ch in (curses.KEY_DOWN,):
-                if self.filtered:
-                    self.selected = min(len(self.filtered) - 1, self.selected + 1)
-            elif ch == curses.KEY_PPAGE:
-                if self.filtered:
-                    self.selected = max(0, self.selected - 10)
-            elif ch == curses.KEY_NPAGE:
-                if self.filtered:
-                    self.selected = min(len(self.filtered) - 1, self.selected + 10)
-            elif ch == curses.KEY_HOME:
-                self.selected = 0
-            elif ch == curses.KEY_END:
-                self.selected = max(0, len(self.filtered) - 1)
-            elif ch == curses.KEY_BTAB:
-                self.cycle_category(-1)
-            elif ch == 9:  # Tab
-                self.cycle_category(1)
-            elif ch == curses.KEY_LEFT:
-                self.cycle_category(-1)
-            elif ch == curses.KEY_RIGHT:
-                self.cycle_category(1)
-            elif ch in (curses.KEY_BACKSPACE, 8, 127):
-                if self.query:
-                    self.query = self.query[:-1]
+                if ch == curses.KEY_UP:
+                    if self.filtered:
+                        self.selected = max(0, self.selected - 1)
+                elif ch == curses.KEY_DOWN:
+                    if self.filtered:
+                        self.selected = min(len(self.filtered) - 1, self.selected + 1)
+                elif ch == curses.KEY_PPAGE:
+                    if self.filtered:
+                        self.selected = max(0, self.selected - 10)
+                elif ch == curses.KEY_NPAGE:
+                    if self.filtered:
+                        self.selected = min(len(self.filtered) - 1, self.selected + 10)
+                elif ch == curses.KEY_HOME:
                     self.selected = 0
-                    self.refresh()
-            elif ch == 27:  # Esc
-                if self.query:
-                    self.query = ""
-                    self.selected = 0
-                    self.refresh()
-                else:
+                elif ch == curses.KEY_END:
+                    self.selected = max(0, len(self.filtered) - 1)
+                elif ch == curses.KEY_BTAB:
+                    self.cycle_category(-1)
+                elif ch == 9:  # Tab
+                    self.cycle_category(1)
+                elif ch == curses.KEY_LEFT:
+                    self.cycle_category(-1)
+                elif ch == curses.KEY_RIGHT:
+                    self.cycle_category(1)
+                elif ch in (curses.KEY_BACKSPACE, 8, 127):
+                    if self.query:
+                        self.query = self.query[:-1]
+                        self.selected = 0
+                        self.refresh()
+                elif ch == 27:  # Esc
+                    if self.query:
+                        self.query = ""
+                        self.selected = 0
+                        self.refresh()
+                    else:
+                        return
+                elif ch in (10, 13, curses.KEY_ENTER):
+                    if self.filtered:
+                        app = self.filtered[self.selected]
+                        err = pa.launch_app(app)
+                        if err:
+                            self.message = f"Could not launch {app['name']}: {err}"
+                            continue
+                        self._maybe_save_state(force=True)
+                        curses.def_prog_mode()
+                        curses.endwin()
+                        return
+                elif isinstance(ch, str) and ch.isprintable():
+                    if len(self.query) < 120:
+                        self.query += ch
+                        self.selected = 0
+                        self.refresh()
+                elif ch == 3:  # Ctrl+C
                     return
-            elif ch in (10, 13, curses.KEY_ENTER):
-                if self.filtered:
-                    app = self.filtered[self.selected]
-                    err = pa.launch_app(app)
-                    if err:
-                        self.message = f"Could not launch {app['name']}: {err}"
-                        continue
-                    curses.def_prog_mode()
-                    curses.endwin()
-                    return
-            elif 32 <= ch <= 126:
-                self.query += chr(ch)
-                self.selected = 0
-                self.refresh()
-            elif ch == curses.KEY_RESIZE:
-                pass
-            elif ch == 3:  # Ctrl+C
-                return
+        finally:
+            self._maybe_save_state(force=True)
 
 
 if __name__ == "__main__":
     locale.setlocale(locale.LC_ALL, "")
+    signal.signal(signal.SIGTERM, lambda *_a: sys.exit(0))
     try:
         curses.wrapper(lambda scr: Launcher().run(scr))
     except KeyboardInterrupt:

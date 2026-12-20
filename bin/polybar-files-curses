@@ -1,21 +1,29 @@
 #!/usr/bin/env python3
 """TUI file manager with mouse support and storage stats."""
 import curses
-import datetime
 import json
 import os
 import shutil
+import signal
 import socket
 import stat
 import subprocess
 import sys
+import threading
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
 
 os.environ.setdefault("ESCDELAY", "25")
 HOME = os.path.expanduser("~")
-sys.path.insert(0, os.path.join(HOME, ".local", "lib"))
+_HERE = os.path.dirname(os.path.realpath(__file__))
+for _lib in (os.path.join(HOME, ".local", "lib"),
+             os.path.join(os.path.dirname(_HERE), "lib")):
+    if _lib not in sys.path:
+        sys.path.insert(0, _lib)
+import tui_ops as ops  # noqa: E402
+import tui_state as ts  # noqa: E402
+import tui_terminal as term  # noqa: E402
 import tui_theme as tt  # noqa: E402
 
 BOOKMARKS_FILE = os.path.join(HOME, ".config", "polybar", "tui-bookmarks.json")
@@ -57,6 +65,97 @@ class Entry:
     mode: int
     is_parent: bool = False
     link_target: str = ""
+
+
+class ScanCancelled(Exception):
+    pass
+
+
+class BackgroundTask:
+    def __init__(self, label, worker, on_done=None):
+        self.label = label
+        self.worker = worker
+        self.on_done = on_done
+        self.cancel = threading.Event()
+        self.lock = threading.Lock()
+        self.current = 0
+        self.total = 0
+        self.status = ""
+        self.done = False
+        self.result = None
+        self.error = None
+        self.thread = None
+
+    def start(self):
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _run(self):
+        try:
+            self.result = self.worker(self)
+        except Exception as exc:
+            self.error = exc
+        finally:
+            self.done = True
+
+    def progress(self, current, total, status=None):
+        with self.lock:
+            self.current = current
+            self.total = total
+            if status is not None:
+                self.status = status
+
+    def snapshot(self):
+        with self.lock:
+            return self.current, self.total, self.status
+
+
+def scan_directory(path, filter_query, show_hidden, sort_key, sort_reverse,
+                   should_stop=None):
+    parent_dir = os.path.dirname(path.rstrip(os.sep)) or "/"
+    entries = []
+    with os.scandir(path) as it:
+        for count, item in enumerate(it, 1):
+            if (should_stop is not None and count % 128 == 0 and
+                    should_stop()):
+                raise ScanCancelled()
+            name = item.name
+            if not show_hidden and name.startswith("."):
+                continue
+            if filter_query and filter_query.casefold() not in name.casefold():
+                continue
+            try:
+                lst = item.stat(follow_symlinks=False)
+                size, mtime, mode = lst.st_size, lst.st_mtime, lst.st_mode
+            except OSError:
+                size, mtime, mode = 0, 0, 0
+            try:
+                is_link = item.is_symlink()
+                is_dir = item.is_dir(follow_symlinks=True)
+            except OSError:
+                is_link, is_dir = False, False
+            target = ""
+            if is_link:
+                try:
+                    target = os.readlink(item.path)
+                except OSError:
+                    pass
+            entries.append(Entry(name, item.path, is_dir, is_link,
+                                 size, mtime, mode, False, target))
+    dirs = [e for e in entries if e.is_dir]
+    files = [e for e in entries if not e.is_dir]
+    keyfn = {
+        "name": lambda e: e.name.casefold(),
+        "size": lambda e: e.size,
+        "mtime": lambda e: e.mtime,
+    }.get(sort_key, lambda e: e.name.casefold())
+    dirs.sort(key=keyfn, reverse=sort_reverse)
+    files.sort(key=keyfn, reverse=sort_reverse)
+    parent_entries = []
+    if parent_dir != path:
+        parent_entries.append(Entry("..", parent_dir, True, False, 0, 0,
+                                    stat.S_IFDIR | 0o755, True))
+    return parent_entries + dirs + files
 
 
 def read_bookmarks():
@@ -131,6 +230,75 @@ def fmt_mtime(ts):
         return ""
 
 
+def compute_preview(entry, show_hidden):
+    data = {"kind": "none"}
+    if entry.is_parent:
+        data = {"kind": "parent", "path": entry.path}
+    elif entry.is_dir:
+        items = []
+        count = 0
+        scanned = 0
+        truncated = False
+        try:
+            with os.scandir(entry.path) as it:
+                for item in it:
+                    scanned += 1
+                    if show_hidden or not item.name.startswith("."):
+                        count += 1
+                        if len(items) < 60:
+                            try:
+                                is_link = item.is_symlink()
+                                is_dir = item.is_dir(follow_symlinks=True)
+                            except OSError:
+                                is_link, is_dir = False, False
+                            items.append((item.name, is_dir, is_link))
+                    if scanned >= PREVIEW_SCAN_LIMIT:
+                        truncated = True
+                        break
+            items.sort(key=lambda x: (0 if x[1] else 1, x[0].casefold()))
+        except OSError as exc:
+            data = {"kind": "error", "error": str(exc)}
+        else:
+            data = {"kind": "dir", "count": count, "items": items[:40],
+                    "truncated": truncated}
+    elif entry.is_link and not entry.is_dir:
+        target = entry.link_target
+        try:
+            if os.path.isdir(entry.path):
+                data = {"kind": "dir_link", "target": target}
+        except OSError:
+            pass
+        if data["kind"] == "none":
+            data = {"kind": "link", "target": target}
+    else:
+        try:
+            st = os.stat(entry.path)
+            if not stat.S_ISREG(st.st_mode):
+                data = {"kind": "special"}
+            elif st.st_size > 4 * 1024 * 1024:
+                data = {"kind": "large", "size": st.st_size}
+            else:
+                flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+                fd = os.open(entry.path, flags)
+                with os.fdopen(fd, "rb") as fh:
+                    raw = fh.read(262144)
+                if b"\x00" in raw[:8192]:
+                    hex_lines = []
+                    for off in range(0, min(len(raw), 128), 8):
+                        chunk = raw[off:off + 8]
+                        hex_lines.append(f"{off:04x}  " + " ".join(f"{b:02x}" for b in chunk))
+                    data = {"kind": "binary", "lines": hex_lines, "size": st.st_size}
+                else:
+                    text = raw.decode("utf-8", errors="replace")
+                    lines = []
+                    for line in text.splitlines()[:200]:
+                        lines.append(line.replace("\t", "    ").replace("\r", "")[:PREVIEW_LINE_CHARS])
+                    data = {"kind": "text", "lines": lines, "size": st.st_size}
+        except OSError as exc:
+            data = {"kind": "error", "error": str(exc)}
+    return data
+
+
 class FileManager:
     def __init__(self, start_path=None):
         self.theme = tt.Theme()
@@ -149,7 +317,9 @@ class FileManager:
         self.clipboard = None
         self.focus = "files"
         self.place_idx = 0
-        self.mounts = tt.disk_mounts()
+        self.mounts = []
+        self.mounts_loading = False
+        self.mount_results = []
         self.bookmarks = read_bookmarks()
         self.places = self.build_places()
         self.msg = ""
@@ -159,19 +329,79 @@ class FileManager:
         self.last_btn = (0.0, -1, -1)
         self.menu = None
         self.preview_cache = OrderedDict()
-        self.last_mount_refresh = time.monotonic()
+        self.last_mount_refresh = 0.0
         self.hits = {}
         self.list_visible_rows = 20
         self.place_scroll = 0
         self.place_visible_rows = 8
+        self.scan_gen = 0
+        self.scanning = False
+        self.loading_path = ""
+        self.bg_lock = threading.Lock()
+        self.scan_results = []
+        self.preview_results = []
+        self.preview_pending = set()
+        self.task = None
+        self.clip_pending = False
+        self.clip_results = []
+        self._clip_thread = None
+        self._last_selected_path = None
+        self._saved_state = None
+        self._last_state_save = 0.0
+        self._state_dirty = True
+        self._restoring = True
         self._reset_hits()
-        requested_start = start_path or HOME
-        start = requested_start
+
+        restored_mode = start_path is None
+        saved = ts.load("files")
+        if isinstance(saved.get("show_hidden"), bool):
+            self.show_hidden = saved["show_hidden"]
+        if saved.get("sort_key") in ("name", "size", "mtime"):
+            self.sort_key = saved["sort_key"]
+        if isinstance(saved.get("sort_reverse"), bool):
+            self.sort_reverse = saved["sort_reverse"]
+        if isinstance(saved.get("filter_query"), str):
+            self.filter_query = saved["filter_query"][:80]
+        restored_focus = saved.get("focus") if saved.get("focus") in ("files", "places") else "files"
+        clip = saved.get("clipboard")
+        if (isinstance(clip, dict) and clip.get("op") in ("copy", "cut") and
+                isinstance(clip.get("paths"), list) and clip["paths"] and
+                all(isinstance(path, str) and os.path.isabs(path) for path in clip["paths"])):
+            self.clipboard = {"op": clip["op"], "paths": list(clip["paths"])}
+        restored_multi = saved.get("multi")
+        self._pending_multi = set()
+        if restored_mode and isinstance(restored_multi, list):
+            self._pending_multi = {path for path in restored_multi
+                                   if isinstance(path, str) and os.path.isabs(path)}
+
+        requested_start = start_path
+        if requested_start is None:
+            saved_cwd = saved.get("cwd")
+            if isinstance(saved_cwd, str) and os.path.isdir(saved_cwd):
+                requested_start = saved_cwd
+            else:
+                requested_start = HOME
+        start = os.path.abspath(os.path.expanduser(str(requested_start)))
         if not os.path.isdir(start):
             start = HOME
-        self.navigate_to(start, push=False, select_first=True, silent=True)
-        if start != requested_start:
+        preferred = None
+        if restored_mode and isinstance(saved.get("selected_path"), str):
+            preferred = saved["selected_path"]
+        ok = self.navigate_to(start, push=False, select_first=preferred is None,
+                              preferred_path=preferred, silent=True,
+                              keep_filter=restored_mode)
+        if restored_mode:
+            saved_place = saved.get("place_idx")
+            if isinstance(saved_place, int) and self.places:
+                self.place_idx = max(0, min(saved_place, len(self.places) - 1))
+            if restored_focus == "places" and self.places:
+                self.focus = "places"
+        self._restoring = False
+        if not ok:
+            self.set_msg(f"Cannot open folder: {requested_start}", "red")
+        elif start != os.path.abspath(os.path.expanduser(str(requested_start))):
             self.set_msg(f"Not a folder: {requested_start} (opened Home)", "red")
+        self.refresh_mounts()
 
     # places / mounts
     def build_places(self):
@@ -212,8 +442,20 @@ class FileManager:
             self.place_idx = max(0, len(self.places) - 1)
 
     def refresh_mounts(self):
-        self.mounts = tt.disk_mounts()
+        if self.mounts_loading:
+            return
+        self.mounts_loading = True
         self.last_mount_refresh = time.monotonic()
+
+        def work():
+            try:
+                data = tt.disk_mounts()
+            except Exception:
+                data = []
+            with self.bg_lock:
+                self.mount_results.append(data)
+
+        threading.Thread(target=work, daemon=True).start()
 
     def current_mount_index(self):
         m = tt.mount_for_path(self.cwd, self.mounts)
@@ -250,78 +492,149 @@ class FileManager:
             cur = self.current_entry()
             if cur is not None and not select_first:
                 old_path = cur.path
-        parent_dir = os.path.dirname(self.cwd.rstrip(os.sep)) or "/"
-        entries = []
+            elif self._last_selected_path and not select_first:
+                old_path = self._last_selected_path
         try:
-            with os.scandir(self.cwd) as it:
-                for item in it:
-                    name = item.name
-                    if not self.show_hidden and name.startswith("."):
-                        continue
-                    if self.filter_query and self.filter_query.casefold() not in name.casefold():
-                        continue
-                    try:
-                        lst = item.stat(follow_symlinks=False)
-                        size, mtime, mode = lst.st_size, lst.st_mtime, lst.st_mode
-                    except OSError:
-                        size, mtime, mode = 0, 0, 0
-                    try:
-                        is_link = item.is_symlink()
-                        is_dir = item.is_dir(follow_symlinks=True)
-                    except OSError:
-                        is_link, is_dir = False, False
-                    target = ""
-                    if is_link:
-                        try:
-                            target = os.readlink(item.path)
-                        except OSError:
-                            pass
-                    entries.append(Entry(name, item.path, is_dir, is_link,
-                                         size, mtime, mode, False, target))
+            with os.scandir(self.cwd):
+                pass
         except OSError as exc:
             self.set_msg(f"Cannot open folder: {exc}", "red")
             return False
-        dirs = [e for e in entries if e.is_dir]
-        files = [e for e in entries if not e.is_dir]
-        keyfn = {
-            "name": lambda e: e.name.casefold(),
-            "size": lambda e: e.size,
-            "mtime": lambda e: e.mtime,
-        }.get(self.sort_key, lambda e: e.name.casefold())
-        dirs.sort(key=keyfn, reverse=self.sort_reverse)
-        files.sort(key=keyfn, reverse=self.sort_reverse)
-        parent_entries = []
-        if parent_dir != self.cwd:
-            parent_entries.append(Entry("..", parent_dir, True, False, 0, 0,
-                                        stat.S_IFDIR | 0o755, True))
-        self.entries = parent_entries + dirs + files
-        if not self.show_hidden:
-            self.multi = {p for p in self.multi
-                          if os.path.basename(p) and not os.path.basename(p).startswith(".")}
-        if self.filter_query and self.multi:
-            entry_paths = {e.path for e in self.entries}
-            self.multi = {p for p in self.multi if p in entry_paths}
+        old_index = self.selected
+        self.scan_gen += 1
+        gen = self.scan_gen
+        self.entries = []
+        self.selected = 0
+        self.scroll = 0
+        self.menu = None
+        self.scanning = True
+        self.loading_path = self.cwd
+        filter_query = self.filter_query
+        show_hidden = self.show_hidden
+        sort_key = self.sort_key
+        sort_reverse = self.sort_reverse
+        path = self.cwd
+
+        def work():
+            try:
+                entries = scan_directory(path, filter_query, show_hidden,
+                                         sort_key, sort_reverse,
+                                         should_stop=lambda: self.scan_gen != gen)
+                error = None
+            except ScanCancelled:
+                return
+            except OSError as exc:
+                entries, error = None, str(exc)
+            with self.bg_lock:
+                self.scan_results.append(
+                    (gen, old_path, select_first, old_index, entries, error))
+
+        threading.Thread(target=work, daemon=True).start()
+        return True
+
+    def _apply_scan(self, result):
+        gen, old_path, select_first, old_index, entries, error = result
+        if gen != self.scan_gen:
+            return
+        self.scanning = False
+        self.loading_path = ""
+        if error is not None:
+            self.entries = []
+            self.selected = 0
+            self.scroll = 0
+            self.set_msg(f"Cannot open folder: {error}", "red")
+            return
+        self.entries = entries
+        if self._pending_multi:
+            self.multi |= self._pending_multi
+            self._pending_multi = set()
+        entry_paths = {e.path for e in entries if not e.is_parent}
+        self.multi = {p for p in self.multi if p in entry_paths}
         idx = None
         if old_path:
-            for i, e in enumerate(self.entries):
-                if e.path == old_path:
+            for i, entry in enumerate(entries):
+                if entry.path == old_path:
                     idx = i
                     break
         if idx is None:
             if select_first or old_path is None:
-                idx = 1 if (self.entries and self.entries[0].is_parent and len(self.entries) > 1) else 0
+                idx = 1 if (entries and entries[0].is_parent and len(entries) > 1) else 0
             else:
-                idx = min(max(0, self.selected), max(0, len(self.entries) - 1))
-        self.selected = idx if self.entries else 0
+                idx = min(max(0, old_index), max(0, len(entries) - 1))
+        self.selected = idx if entries else 0
         if self.selected < self.scroll:
             self.scroll = self.selected
         elif self.selected >= self.scroll + self.list_visible_rows:
             self.scroll = max(0, self.selected - self.list_visible_rows + 1)
-        if self.scroll + self.list_visible_rows > len(self.entries):
-            self.scroll = max(0, len(self.entries) - self.list_visible_rows)
+        if self.scroll + self.list_visible_rows > len(entries):
+            self.scroll = max(0, len(entries) - self.list_visible_rows)
+        if self.scroll < 0:
+            self.scroll = 0
+        cur = self.current_entry()
+        if cur is not None and not cur.is_parent:
+            self._last_selected_path = cur.path
+
+    def _poll_background(self):
+        changed = False
+        with self.bg_lock:
+            scan_results = self.scan_results
+            self.scan_results = []
+            preview_results = self.preview_results
+            self.preview_results = []
+            mount_results = self.mount_results
+            self.mount_results = []
+            clip_results = self.clip_results
+            self.clip_results = []
+        if scan_results:
+            for result in scan_results:
+                self._apply_scan(result)
+            changed = True
+        if preview_results:
+            for key, data in preview_results:
+                self.preview_pending.discard(key)
+                self.preview_cache[key] = data
+                self.preview_cache.move_to_end(key)
+            while len(self.preview_cache) > PREVIEW_CACHE_SIZE:
+                self.preview_cache.popitem(last=False)
+            changed = True
+        if mount_results:
+            self.mounts = mount_results[-1]
+            self.mounts_loading = False
+            self.last_mount_refresh = time.monotonic()
+            changed = True
+        if clip_results:
+            self.clip_pending = False
+            for ok, count in clip_results:
+                label = "path" if count == 1 else "paths"
+                if ok:
+                    self.set_msg(f"Copied {count} {label} to clipboard", "green")
+                else:
+                    self.set_msg("No clipboard tool found (install xclip or wl-clipboard)", "red")
+            changed = True
+        if self.task is not None and self.task.done:
+            task = self.task
+            self.task = None
+            if task.on_done is not None:
+                task.on_done(task)
+            changed = True
+        return changed
+
+    def _has_background_work(self):
+        return bool(self.task or self.scanning or self.mounts_loading or
+                    self.clip_pending or self.preview_pending)
+
+    def _start_task(self, label, worker, on_done):
+        if self.task is not None:
+            self.set_msg("Another file operation is still running", "amber")
+            return False
+        task = BackgroundTask(label, worker, on_done)
+        self.task = task
+        self.menu = None
+        task.start()
         return True
 
-    def navigate_to(self, path, push=True, select_first=True, silent=False):
+    def navigate_to(self, path, push=True, select_first=True, silent=False,
+                    preferred_path=None, keep_filter=False):
         path = os.path.abspath(os.path.expanduser(path))
         if not os.path.isdir(path):
             self.set_msg(f"Not a folder: {path}", "red")
@@ -335,18 +648,20 @@ class FileManager:
             "entries": self.entries,
             "back": self.back[:],
             "fwd": self.fwd[:],
+            "last_path": self._last_selected_path,
         }
         if push and path != self.cwd:
             self.back.append(self.cwd)
             self.fwd.clear()
         self.cwd = path
-        self.filter_query = ""
+        if not keep_filter:
+            self.filter_query = ""
         self.multi.clear()
         self.selected = 0
         self.scroll = 0
         if not silent:
             self.msg = ""
-        if not self.refresh(select_first=select_first):
+        if not self.refresh(select_first=select_first, preferred_path=preferred_path):
             if not prev["cwd"]:
                 self.cwd = HOME
                 self.filter_query = ""
@@ -365,10 +680,14 @@ class FileManager:
             self.entries = prev["entries"]
             self.back = prev["back"]
             self.fwd = prev["fwd"]
+            self._last_selected_path = prev["last_path"]
             return False
         self.focus = "files"
         self.place_idx = max(0, self.active_place_index() or 0)
-        # limit preview cache size
+        if preferred_path:
+            self._last_selected_path = preferred_path
+        elif path != prev["cwd"]:
+            self._last_selected_path = None
         if len(self.preview_cache) > 120:
             self.preview_cache.clear()
         return True
@@ -393,12 +712,7 @@ class FileManager:
         if parent == old:
             self.set_msg("Already at the filesystem root", "dim")
             return
-        self.navigate_to(parent, select_first=False)
-        for i, e in enumerate(self.entries):
-            if e.path == old:
-                self.selected = i
-                self.ensure_visible()
-                break
+        self.navigate_to(parent, select_first=False, preferred_path=old)
 
     def go_home(self):
         self.navigate_to(HOME)
@@ -440,7 +754,8 @@ class FileManager:
         else:
             self.sort_key = key
             self.sort_reverse = False
-        self.refresh()
+        if not self.refresh():
+            return
         arrow = "↓" if self.sort_reverse else "↑"
         self.set_msg(f"Sorted by {key} {arrow}", "foreground-alt")
 
@@ -450,13 +765,19 @@ class FileManager:
             nxt = order[(order.index(self.sort_key) + 1) % len(order)]
         except ValueError:
             nxt = "name"
+        previous = self.sort_key
         self.sort_key = nxt
         self.sort_reverse = False
-        self.refresh()
+        if not self.refresh():
+            self.sort_key = previous
+            return False
+        return True
 
     def toggle_hidden(self):
         self.show_hidden = not self.show_hidden
-        self.refresh()
+        if not self.refresh():
+            self.show_hidden = not self.show_hidden
+            return
         self.set_msg(f"Hidden files {'shown' if self.show_hidden else 'hidden'}",
                      "foreground-alt")
 
@@ -535,6 +856,26 @@ class FileManager:
         self.refresh(preferred_path=dest, select_first=False)
         self.set_msg(f"Renamed to {new_name}", "green")
 
+    def _on_trash_done(self, task):
+        if task.error is not None:
+            self.set_msg(f"Trash failed: {task.error}", "red")
+            return
+        res = task.result or {}
+        trashed = res.get("trashed", [])
+        failed = res.get("failed", [])
+        for path in trashed:
+            self.multi.discard(path)
+        self.refresh(select_first=False)
+        if res.get("cancelled"):
+            msg = f"Cancelled after {len(trashed)} item(s)"
+            if failed:
+                msg += f"; failed: {', '.join(failed[:2])}"
+            self.set_msg(msg, "amber")
+        elif failed:
+            self.set_msg(f"Moved {len(trashed)}, failed: {', '.join(failed[:2])}", "amber")
+        else:
+            self.set_msg(f"Moved {len(trashed)} item(s) to Trash", "green")
+
     def trash_targets(self, paths=None):
         targets = list(paths) if paths is not None else self.targets()
         if not targets:
@@ -546,18 +887,15 @@ class FileManager:
             what = f"{len(targets)} items"
         if not self.confirm("Move to Trash", f"Move {what} to the Trash?"):
             return
-        try:
-            res = subprocess.run(["gio", "trash", "--"] + targets,
-                                 capture_output=True, text=True, timeout=30)
-            if res.returncode != 0:
-                raise RuntimeError(res.stderr.strip() or f"gio exit {res.returncode}")
-        except Exception as exc:
-            self.set_msg(f"Trash failed: {exc}", "red")
+        if not shutil.which("gio"):
+            self.set_msg("Trash needs gio (install glib2 or gio-utils)", "red")
             return
-        for p in targets:
-            self.multi.discard(p)
-        self.refresh(select_first=False)
-        self.set_msg(f"Moved {what} to Trash", "green")
+        target_copy = list(targets)
+
+        def worker(task):
+            return ops.trash_items(task, target_copy)
+
+        self._start_task("Move to Trash", worker, self._on_trash_done)
 
     def clipboard_set(self, op, paths=None):
         targets = list(paths) if paths is not None else self.targets()
@@ -569,85 +907,158 @@ class FileManager:
         self.set_msg(f"{verb} {len(targets)} item(s). Press v to paste", "sky")
 
     def copy_to_clipboard(self, text):
-        commands = []
-        if os.environ.get("WAYLAND_DISPLAY"):
-            commands.append(["wl-copy"])
-        commands.extend([
-            ["xclip", "-selection", "clipboard"],
-            ["xsel", "--clipboard", "--input"],
-            ["wl-copy"],
-        ])
-        seen = set()
-        for cmd in commands:
-            if cmd[0] in seen or not shutil.which(cmd[0]):
-                continue
-            seen.add(cmd[0])
-            try:
-                subprocess.run(cmd, input=text, text=True, timeout=5,
-                               stdout=subprocess.DEVNULL,
-                               stderr=subprocess.DEVNULL, check=True)
-                return True
-            except Exception:
-                continue
-        return False
+        return ops.write_clipboard(text)
 
     def copy_paths(self, paths=None):
         targets = list(paths) if paths is not None else self.targets()
         if not targets:
             self.set_msg("Select an item first", "dim")
             return
-        if self.copy_to_clipboard("\n".join(targets)):
-            label = "path" if len(targets) == 1 else "paths"
-            self.set_msg(f"Copied {len(targets)} {label} to clipboard", "green")
+        if self.clip_pending:
+            self.set_msg("Clipboard is busy, try again", "dim")
+            return
+        text = "\n".join(targets)
+        count = len(targets)
+        self.clip_pending = True
+        label = "path" if count == 1 else "paths"
+        self.set_msg(f"Copying {count} {label} to clipboard...", "sky")
+
+        def work():
+            ok = ops.write_clipboard(text)
+            with self.bg_lock:
+                self.clip_results.append((ok, count))
+
+        self._clip_thread = threading.Thread(target=work, daemon=True)
+        self._clip_thread.start()
+
+    def prompt_conflict(self, count):
+        options = [("r", "Replace", "red"), ("s", "Skip", "sky"),
+                   ("k", "Keep both", "green")]
+        keys = {"r": "replace", "s": "skip", "k": "keep"}
+        old_timeout = 500
+        try:
+            self.scr.timeout(-1)
+            while True:
+                h, w = self.scr.getmaxyx()
+                bw = min(max(58, 16 + len(str(count))), w - 6)
+                inner, (_bx, _by, _bw, _bh) = self._overlay_card("PASTE CONFLICT", bw, 8, "amber")
+                rects = []
+                if inner:
+                    ix, iy, iw, _ih = inner
+                    msg = f"{count} item(s) already exist in this folder."
+                    tt.put(self.scr, iy, ix + 1, tt.fit(msg, iw - 2),
+                           self.theme.attr("foreground", "surface-hi"))
+                    tt.put(self.scr, iy + 1, ix + 1,
+                           tt.fit("Choose what to do with existing items", iw - 2),
+                           self.theme.attr("dim", "surface-hi"))
+                    bx = ix + 1
+                    for key, label, role in options:
+                        txt = f"[{key}] {label}"
+                        tt.put(self.scr, iy + 3, bx, txt,
+                               self.theme.attr(role, "surface-hi", bold=True))
+                        rects.append((bx, bx + tt.display_width(txt), iy + 3, key))
+                        bx += tt.display_width(txt) + 2
+                    tt.put(self.scr, iy + 5, ix + 1,
+                           tt.fit("r replace · s skip · k keep both · Esc cancel", iw - 2),
+                           self.theme.attr("dim", "surface-hi"))
+                can_choose = inner is not None
+                self.scr.refresh()
+                ch = self.scr.getch()
+                if not can_choose:
+                    if ch == curses.KEY_RESIZE:
+                        continue
+                    if ch in (27, 3):
+                        return None
+                    continue
+                if ch in (ord("r"), ord("R")):
+                    return "replace"
+                if ch in (ord("s"), ord("S"), 10, 13, curses.KEY_ENTER):
+                    return "skip"
+                if ch in (ord("k"), ord("K")):
+                    return "keep"
+                if ch in (27, ord("q"), ord("Q"), 3):
+                    return None
+                if ch == curses.KEY_MOUSE:
+                    try:
+                        _, mx, my, _, bstate = curses.getmouse()
+                    except curses.error:
+                        continue
+                    if bstate & (getattr(curses, "BUTTON1_CLICKED", 0) |
+                                 getattr(curses, "BUTTON1_PRESSED", 0)):
+                        for x1, x2, ry, key in rects:
+                            if my == ry and x1 <= mx < x2:
+                                return keys[key]
+                        return None
+        finally:
+            try:
+                self.scr.timeout(old_timeout)
+            except curses.error:
+                pass
+
+    def _on_paste_done(self, task, op):
+        if task.error is not None:
+            self.set_msg(f"Paste failed: {task.error}", "red")
+            return
+        res = task.result or {}
+        moved = res.get("moved", [])
+        failed = list(res.get("failed", []))
+        skipped = res.get("skipped", 0)
+        done = res.get("done", 0)
+        finished = max(0, done - len(failed) - skipped)
+        if op == "cut" and moved and self.clipboard:
+            moved_set = set(moved)
+            remaining = [p for p in self.clipboard.get("paths", []) if p not in moved_set]
+            if remaining:
+                self.clipboard["paths"] = remaining
+            else:
+                self.clipboard = None
+        self.refresh(select_first=False)
+        if res.get("cancelled"):
+            msg = f"Cancelled after {finished} item(s)"
         else:
-            self.set_msg("No clipboard tool found (install xclip or wl-clipboard)", "red")
+            msg = f"Pasted {finished} item(s)"
+        if skipped:
+            msg += f", skipped {skipped}"
+        if failed:
+            msg += f", failed: {', '.join(failed[:2])}"
+        role = "amber" if (res.get("cancelled") or failed or skipped) else "green"
+        self.set_msg(msg, role)
 
     def paste_clipboard(self):
         cb = self.clipboard
         if not cb or not cb.get("paths"):
             self.set_msg("Clipboard is empty (use c or x first)", "dim")
             return
-        if self.scr is not None:
-            self.set_msg(f"Pasting {len(cb['paths'])} item(s)...", "sky")
-            self.draw(self.scr)
-            self.scr.refresh()
-        done = 0
-        failed = []
-        op = cb.get("op", "copy")
-        for src in list(cb["paths"]):
-            if not os.path.lexists(src):
-                failed.append(f"{os.path.basename(src)} (missing)")
+        if self.task is not None:
+            self.set_msg("Another file operation is still running", "amber")
+            return
+        if self.scanning:
+            self.set_msg("Folder is still loading", "dim")
+            return
+        paths = list(cb["paths"])
+        conflicts = 0
+        for src in paths:
+            base = os.path.basename(src.rstrip(os.sep))
+            if not base:
                 continue
-            dest = os.path.join(self.cwd, os.path.basename(src))
-            src_abs = os.path.abspath(src)
-            dest_abs = os.path.abspath(dest)
-            if dest_abs == src_abs:
-                failed.append(f"{os.path.basename(src)} (same folder)")
-                continue
-            if (op == "copy" and os.path.isdir(src) and not os.path.islink(src) and
-                    dest_abs.startswith(src_abs + os.sep)):
-                failed.append(f"{os.path.basename(src)} (inside itself)")
+            dest = os.path.join(self.cwd, base)
+            if os.path.abspath(dest) == os.path.abspath(src):
                 continue
             if os.path.lexists(dest):
-                failed.append(f"{os.path.basename(src)} (exists)")
-                continue
-            try:
-                if op == "cut":
-                    shutil.move(src, dest)
-                elif os.path.isdir(src) and not os.path.islink(src):
-                    shutil.copytree(src, dest, symlinks=True)
-                else:
-                    shutil.copy2(src, dest, follow_symlinks=False)
-                done += 1
-            except Exception as exc:
-                failed.append(f"{os.path.basename(src)} ({exc})")
-        if op == "cut" and done:
-            self.clipboard = None
-        self.refresh(select_first=False)
-        if failed:
-            self.set_msg(f"Pasted {done}, skipped: {', '.join(failed[:2])}", "amber")
-        else:
-            self.set_msg(f"Pasted {done} item(s)", "green")
+                conflicts += 1
+        policy = "skip"
+        if conflicts:
+            policy = self.prompt_conflict(conflicts)
+            if policy is None:
+                return
+        op = cb.get("op", "copy")
+        dest_dir = self.cwd
+
+        def worker(task):
+            return ops.paste_items(task, op, paths, dest_dir, policy)
+
+        self._start_task("Paste", worker,
+                         lambda task: self._on_paste_done(task, op))
 
     def toggle_bookmark(self):
         path = self.cwd
@@ -667,12 +1078,9 @@ class FileManager:
             self.set_msg(f"Bookmarked: {path}", "green")
 
     def launch_ncdu(self):
-        try:
-            subprocess.Popen(["ptyxis", "--", "ncdu", self.cwd],
-                             start_new_session=True,
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        except Exception as exc:
-            self.set_msg(f"Could not launch ncdu: {exc}", "red")
+        err = term.launch_terminal(["ncdu", self.cwd])
+        if err:
+            self.set_msg(f"Could not launch ncdu: {err}", "red")
             return
         send_host_line("toggle files")
         self.running = False
@@ -685,75 +1093,23 @@ class FileManager:
         if hit is not None:
             self.preview_cache.move_to_end(key)
             return hit
-        data = {"kind": "none"}
-        if entry.is_parent:
-            data = {"kind": "parent", "path": entry.path}
-        elif entry.is_dir:
-            items = []
-            count = 0
-            scanned = 0
-            truncated = False
+        if key in self.preview_pending:
+            return {"kind": "loading"}
+        if len(self.preview_pending) >= 4:
+            return {"kind": "loading"}
+        self.preview_pending.add(key)
+        show_hidden = self.show_hidden
+
+        def work():
             try:
-                with os.scandir(entry.path) as it:
-                    for item in it:
-                        scanned += 1
-                        if self.show_hidden or not item.name.startswith("."):
-                            count += 1
-                            if len(items) < 60:
-                                try:
-                                    is_link = item.is_symlink()
-                                    is_dir = item.is_dir(follow_symlinks=True)
-                                except OSError:
-                                    is_link, is_dir = False, False
-                                items.append((item.name, is_dir, is_link))
-                        if scanned >= PREVIEW_SCAN_LIMIT:
-                            truncated = True
-                            break
-                items.sort(key=lambda x: (0 if x[1] else 1, x[0].casefold()))
-            except OSError as exc:
+                data = compute_preview(entry, show_hidden)
+            except Exception as exc:
                 data = {"kind": "error", "error": str(exc)}
-            else:
-                data = {"kind": "dir", "count": count, "items": items[:40],
-                        "truncated": truncated}
-        elif entry.is_link and not entry.is_dir:
-            target = entry.link_target
-            try:
-                if os.path.isdir(entry.path):
-                    data = {"kind": "dir_link", "target": target}
-            except OSError:
-                pass
-            if data["kind"] == "none":
-                data = {"kind": "link", "target": target}
-        else:
-            try:
-                st = os.stat(entry.path)
-                if not stat.S_ISREG(st.st_mode):
-                    data = {"kind": "special"}
-                elif st.st_size > 4 * 1024 * 1024:
-                    data = {"kind": "large", "size": st.st_size}
-                else:
-                    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
-                    fd = os.open(entry.path, flags)
-                    with os.fdopen(fd, "rb") as fh:
-                        raw = fh.read(262144)
-                    if b"\x00" in raw[:8192]:
-                        hex_lines = []
-                        for off in range(0, min(len(raw), 128), 8):
-                            chunk = raw[off:off + 8]
-                            hex_lines.append(f"{off:04x}  " + " ".join(f"{b:02x}" for b in chunk))
-                        data = {"kind": "binary", "lines": hex_lines, "size": st.st_size}
-                    else:
-                        text = raw.decode("utf-8", errors="replace")
-                        lines = []
-                        for line in text.splitlines()[:200]:
-                            lines.append(line.replace("\t", "    ").replace("\r", "")[:PREVIEW_LINE_CHARS])
-                        data = {"kind": "text", "lines": lines, "size": st.st_size}
-            except OSError as exc:
-                data = {"kind": "error", "error": str(exc)}
-        self.preview_cache[key] = data
-        while len(self.preview_cache) > PREVIEW_CACHE_SIZE:
-            self.preview_cache.popitem(last=False)
-        return data
+            with self.bg_lock:
+                self.preview_results.append((key, data))
+
+        threading.Thread(target=work, daemon=True).start()
+        return {"kind": "loading"}
 
     # modal dialogs
     def _overlay_card(self, title, width, height, accent="sky"):
@@ -766,13 +1122,18 @@ class FileManager:
                             accent=accent, bg="surface-hi"), (bx, by, bw, bh)
 
     def prompt_input(self, title, initial="", hint=""):
-        value = initial
-        curses.curs_set(1)
+        value = str(initial)
+        cursor = len(value)
         try:
+            curses.curs_set(1)
+        except curses.error:
+            pass
+        try:
+            self.scr.timeout(-1)
             while True:
                 h, w = self.scr.getmaxyx()
-                bw = min(max(44, len(title) + 26), w - 6)
-                inner, (bx, by, bw, bh) = self._overlay_card(title, bw, 5, "sky")
+                bw = min(max(44, tt.display_width(title) + 26), w - 6)
+                inner, (_bx, _by, _bw, _bh) = self._overlay_card(title, bw, 5, "sky")
                 if inner:
                     ix, iy, iw, ih = inner
                     if hint and ih > 1:
@@ -781,38 +1142,94 @@ class FileManager:
                     if ih > 2:
                         tt.fill_line(self.scr, iy + 2, ix, iw,
                                      self.theme.attr("foreground", "background"))
-                        visible = value
-                        if len(visible) > iw - 3:
-                            visible = visible[-(iw - 3):]
+                        limit = max(1, iw - 4)
+                        start_idx = 0
+                        while (start_idx < cursor and
+                               tt.display_width(value[start_idx:cursor]) > limit - 1):
+                            start_idx += 1
+                        end_idx = cursor
+                        while (end_idx < len(value) and
+                               tt.display_width(value[start_idx:end_idx + 1]) <= limit):
+                            end_idx += 1
+                        visible = value[start_idx:end_idx]
+                        prefix_w = tt.display_width(value[start_idx:cursor])
                         tt.put(self.scr, iy + 2, ix + 1, " " + visible,
-                               self.theme.attr("foreground", "background"))
+                               self.theme.attr("foreground", "background"), iw - 2)
                         try:
                             curses.curs_set(1)
-                            self.scr.move(iy + 2, ix + 1 + 1 + len(visible))
+                            self.scr.move(iy + 2, min(ix + iw - 2, ix + 2 + prefix_w))
                         except curses.error:
                             pass
                 self.scr.refresh()
-                ch = self.scr.getch()
-                if ch in (10, 13, curses.KEY_ENTER):
-                    return value
-                if ch == 27:
+                try:
+                    key = self.scr.get_wch()
+                except curses.error:
+                    continue
+                except KeyboardInterrupt:
                     return None
-                if ch in (curses.KEY_BACKSPACE, 8, 127):
-                    value = value[:-1]
-                elif 32 <= ch <= 126:
-                    value += chr(ch)
-                elif ch == curses.KEY_RESIZE:
+                if isinstance(key, str):
+                    if key in ("\n", "\r"):
+                        return value
+                    if key in ("\x1b", "\x03"):
+                        return None
+                    if key in ("\x7f", "\x08"):
+                        if cursor > 0:
+                            value = value[:cursor - 1] + value[cursor:]
+                            cursor -= 1
+                    elif key == "\x15":  # Ctrl+U clear
+                        value = ""
+                        cursor = 0
+                    elif key == "\x01":  # Ctrl+A home
+                        cursor = 0
+                    elif key == "\x05":  # Ctrl+E end
+                        cursor = len(value)
+                    elif key and key.isprintable():
+                        value = value[:cursor] + key + value[cursor:]
+                        cursor += 1
+                    continue
+                if key in (10, 13, curses.KEY_ENTER):
+                    return value
+                if key in (27,):
+                    return None
+                if key == curses.KEY_LEFT:
+                    cursor = max(0, cursor - 1)
+                elif key == curses.KEY_RIGHT:
+                    cursor = min(len(value), cursor + 1)
+                elif key == curses.KEY_HOME:
+                    cursor = 0
+                elif key == curses.KEY_END:
+                    cursor = len(value)
+                elif key == curses.KEY_DC:
+                    if cursor < len(value):
+                        value = value[:cursor] + value[cursor + 1:]
+                elif key in (curses.KEY_BACKSPACE, 8, 127):
+                    if cursor > 0:
+                        value = value[:cursor - 1] + value[cursor:]
+                        cursor -= 1
+                elif key == curses.KEY_RESIZE:
                     continue
         finally:
             try:
                 curses.curs_set(0)
+                self.scr.timeout(500)
             except curses.error:
                 pass
 
     def confirm(self, title, message):
+        self.scr.timeout(-1)
+        try:
+            return self._confirm_loop(title, message)
+        finally:
+            try:
+                self.scr.timeout(500)
+            except curses.error:
+                pass
+
+    def _confirm_loop(self, title, message):
         while True:
             h, w = self.scr.getmaxyx()
-            inner, (bx, by, bw, bh) = self._overlay_card(title, min(max(46, len(message) + 12), w - 6), 7, "amber")
+            inner, (bx, by, bw, bh) = self._overlay_card(
+                title, min(max(46, tt.display_width(message) + 12), w - 6), 7, "amber")
             yes_rect = no_rect = None
             if inner:
                 ix, iy, iw, ih = inner
@@ -861,7 +1278,8 @@ class FileManager:
         sections = [
             ("NAVIGATION", [
                 ("↑↓ / j k", "move selection"),
-                ("Enter / → / double-click", "open folder or file"),
+                ("PgUp/PgDn, Home/End", "page and jump in the list"),
+                ("Enter / → / l / double-click", "open folder or file"),
                 ("Backspace / ←", "parent folder"),
                 ("Tab / Shift+Tab", "switch between Files and Places"),
                 ("~", "go home"),
@@ -880,6 +1298,7 @@ class FileManager:
                 ("/", "filter folder (Esc in list clears)"),
                 (".", "show / hide dotfiles"),
                 ("s", "cycle sort (or click headers)"),
+                ("r / F5", "refresh folder, mounts and places"),
                 ("d", "open ncdu disk analyzer here"),
             ]),
             ("MOUSE", [
@@ -896,7 +1315,7 @@ class FileManager:
             self.scr.timeout(-1)
             while True:
                 h, w = self.scr.getmaxyx()
-                bw = min(max(66, 72), w - 6)
+                bw = min(94, w - 6)
                 lines = []
                 for head, items in sections:
                     lines.append(("head", head))
@@ -1194,6 +1613,10 @@ class FileManager:
             if row < iy + ih:
                 tt.put(scr, row, ix, tt.fit("MOUNTS", iw), t.attr("dim", "surface", bold=True))
                 row += 1
+            if not self.mounts and row < iy + ih:
+                tt.put(scr, row, ix, tt.fit("loading..." if self.mounts_loading else "none", iw),
+                       t.attr("dim", "surface"))
+                row += 1
             cur_mi = self.current_mount_index()
             for mi, m in enumerate(self.mounts):
                 if row + 1 >= iy + ih:
@@ -1239,7 +1662,9 @@ class FileManager:
         # file list
         f_title = "CONTENTS"
         item_count = sum(1 for e in self.entries if not e.is_parent)
-        if self.filter_query:
+        if self.scanning:
+            tr = "loading..."
+        elif self.filter_query:
             tr = f"filter: {self.filter_query}"
         elif self.sort_key != "name" or self.sort_reverse:
             tr = f"sort: {self.sort_key} {'↓' if self.sort_reverse else '↑'}"
@@ -1286,7 +1711,11 @@ class FileManager:
                 self.scroll = self.selected - vis_rows + 1
             if self.scroll < 0:
                 self.scroll = 0
-            if self.entries:
+            if self.scanning:
+                tt.put(scr, list_top + 1, ix + 2,
+                       tt.fit("Loading folder...", iw - 4),
+                       t.attr("dim", "surface"))
+            elif self.entries:
                 for r in range(vis_rows):
                     ei = self.scroll + r
                     if ei >= len(self.entries):
@@ -1325,7 +1754,7 @@ class FileManager:
                         tt.put(scr, ry, ix + mtime_x, tt.fit(mt, 12),
                                t.attr("dim", bg))
                     self.hits["list"].append((ry, ei))
-            if item_count == 0:
+            if item_count == 0 and not self.scanning:
                 row_y = list_top + (1 if self.entries else 0)
                 if row_y < iy + ih:
                     msg = ("Empty folder" if not self.filter_query else
@@ -1353,7 +1782,8 @@ class FileManager:
             self.hits["storage_box"] = (ix, iy, iw, ih)
             cur_mi = self.current_mount_index()
             if not self.mounts:
-                tt.put(scr, iy, ix + 1, "No mounted filesystems", t.attr("dim", "surface"))
+                msg = "Loading mounts..." if self.mounts_loading else "No mounted filesystems"
+                tt.put(scr, iy, ix + 1, tt.fit(msg, iw - 2), t.attr("dim", "surface"))
             for mi, m in enumerate(self.mounts):
                 ry = iy + mi * 4
                 if ry + 2 >= iy + ih:
@@ -1391,7 +1821,9 @@ class FileManager:
             if inner:
                 ix, iy, iw, ih = inner
                 if cur is None:
-                    tt.put(scr, iy, ix + 1, "Select an item", t.attr("dim", "surface"))
+                    tt.put(scr, iy, ix + 1,
+                           "Loading..." if self.scanning else "Select an item",
+                           t.attr("dim", "surface"))
                 else:
                     row = iy
                     tt.put(scr, row, ix + 1, tt.fit(cur.name, iw - 2),
@@ -1412,14 +1844,19 @@ class FileManager:
                            t.attr("sky", "surface"))
                     row += 1
                     pdata = self.preview_data(cur)
-                    if cur.is_dir and pdata.get("kind") == "dir":
-                        suffix = "+" if pdata.get("truncated") else ""
-                        size_txt = f"size   {pdata.get('count', 0)}{suffix} items"
-                    else:
-                        size_txt = f"size   {tt.hsize(cur.size, compact=False)}"
-                    tt.put(scr, row, ix + 1, tt.fit(size_txt, iw - 2),
-                           t.attr("foreground-alt", "surface"))
-                    row += 1
+                    if not cur.is_parent:
+                        if pdata.get("kind") == "loading":
+                            size_txt = "size   ..."
+                        elif cur.is_dir and pdata.get("kind") == "dir":
+                            count = pdata.get("count", 0)
+                            suffix = "+" if pdata.get("truncated") else ""
+                            unit = "item" if count == 1 else "items"
+                            size_txt = f"size   {count}{suffix} {unit}"
+                        else:
+                            size_txt = f"size   {tt.hsize(cur.size, compact=False)}"
+                        tt.put(scr, row, ix + 1, tt.fit(size_txt, iw - 2),
+                               t.attr("foreground-alt", "surface"))
+                        row += 1
                     mt = cur.mtime and time.strftime("%Y-%m-%d %H:%M", time.localtime(cur.mtime)) or ""
                     tt.put(scr, row, ix + 1, tt.fit(f"mtime  {mt}", iw - 2),
                            t.attr("dim", "surface"))
@@ -1479,14 +1916,19 @@ class FileManager:
                         elif kind == "dir_link":
                             tt.put(scr, row, ix + 1, "Directory symlink",
                                    t.attr("dim", "surface"))
+                        elif kind == "loading":
+                            tt.put(scr, row, ix + 1, "Loading preview...",
+                                   t.attr("dim", "surface"))
 
         # footer
         if self.msg:
             left = self.msg
             left_attr = t.attr(self.msg_role, bold=True)
+        elif self.scanning:
+            left = "Loading folder..."
+            left_attr = t.attr("foreground-alt")
         else:
-            cur_path = self.current_entry().path if self.current_entry() else ""
-            left = f"{len([e for e in self.entries if not e.is_parent])} items"
+            left = f"{item_count} item{'s' if item_count != 1 else ''}"
             if self.multi:
                 left += f" · {len(self.multi)} selected"
             if self.filter_query:
@@ -1505,7 +1947,50 @@ class FileManager:
         tt.put(scr, h - 1, 1, tt.fit(hints, w - 2), t.attr("dim"))
 
         self.draw_menu()
+        self.draw_task(scr)
         scr.refresh()
+
+    def draw_task(self, scr):
+        task = self.task
+        if task is None:
+            return
+        h, w = scr.getmaxyx()
+        t = self.theme
+        label = f"{task.label.upper()}"
+        bw = min(max(56, tt.display_width(task.label) + 14), w - 6)
+        inner, (_bx, _by, _bw, _bh) = self._overlay_card(label, bw, 8, "amber")
+        if not inner:
+            return
+        ix, iy, iw, ih = inner
+        current, total, status = task.snapshot()
+        status_text = status or "Working..."
+        tt.put(scr, iy, ix + 1, tt.fit(status_text, iw - 2),
+               t.attr("foreground-alt", "surface-hi"))
+        bar_w = max(10, iw - 2)
+        if task.cancel.is_set():
+            bar = "░" * bar_w
+            foot = "Cancelling..."
+        elif total > 0 and (total > 1 or current > 0):
+            frac = max(0.0, min(1.0, current / total))
+            filled = int(round(frac * bar_w))
+            bar = "█" * filled + "░" * (bar_w - filled)
+            foot = f"{current}/{total}  ·  Esc cancel"
+        else:
+            phase = int(time.monotonic() * 10) % max(1, bar_w * 2)
+            pos = phase if phase <= bar_w else bar_w * 2 - phase
+            bar = "░" * bar_w
+            start = min(bar_w, max(0, pos - 5))
+            end = min(bar_w, start + 5)
+            bar = "█" * start + "█" * (end - start) + "░" * (bar_w - end)
+            foot = "Esc cancel"
+        tt.put(scr, iy + 2, ix + 1, bar[:bar_w], t.attr("amber", "surface-hi"))
+        if ih > 3:
+            tt.put(scr, iy + 3, ix + 1, tt.fit(foot, iw - 2),
+                   t.attr("dim", "surface-hi"))
+        if ih > 4:
+            hint = "Runs in the background; the window stays responsive"
+            tt.put(scr, iy + ih - 1, ix + 1, tt.fit(hint, iw - 2),
+                   t.attr("dim", "surface-hi"))
 
     def draw_bar(self, scr, y, x, width, pct, accent, bg):
         width = max(1, width)
@@ -1590,10 +2075,16 @@ class FileManager:
                     e = self.entries[ei]
                     self.focus = "files"
                     if mx < lb[0] + 4:
+                        now = time.monotonic()
+                        prev = self.last_click
+                        if (prev[2] == "checkbox" and prev[1] == ei and
+                                now - prev[0] <= 0.45):
+                            self.last_click = (now, -1, "none")
+                            return
                         if not e.is_parent:
                             self.toggle_multi(e)
                         self.selected = ei
-                        self.last_click = (time.monotonic(), ei, "checkbox")
+                        self.last_click = (now, ei, "checkbox")
                         return
                     now = time.monotonic()
                     prev = self.last_click
@@ -1636,10 +2127,10 @@ class FileManager:
         elif name == "home":
             self.go_home()
         elif name == "refresh":
-            self.refresh()
-            self.refresh_mounts()
             self.reload_places()
-            self.set_msg("Refreshed", "foreground-alt")
+            self.refresh_mounts()
+            if self.refresh():
+                self.set_msg("Refreshed", "foreground-alt")
         elif name == "hidden":
             self.toggle_hidden()
         elif name == "sort":
@@ -1648,11 +2139,77 @@ class FileManager:
             self.launch_ncdu()
 
     # input loop
+    def state_snapshot(self):
+        cur = self.current_entry()
+        if cur is not None and not cur.is_parent:
+            self._last_selected_path = cur.path
+        clip = None
+        if self.clipboard and self.clipboard.get("paths"):
+            clip = {"op": self.clipboard.get("op", "copy"),
+                    "paths": list(self.clipboard["paths"])}
+        return {
+            "cwd": self.cwd,
+            "filter_query": self.filter_query,
+            "show_hidden": self.show_hidden,
+            "sort_key": self.sort_key,
+            "sort_reverse": self.sort_reverse,
+            "focus": self.focus,
+            "place_idx": self.place_idx,
+            "multi": sorted(self.multi),
+            "clipboard": clip,
+            "selected_path": self._last_selected_path,
+        }
+
+    def _maybe_save_state(self, force=False):
+        if self._restoring:
+            return False
+        now = time.monotonic()
+        if not force and now - self._last_state_save < 0.15:
+            return False
+        snap = self.state_snapshot()
+        if not force and snap == self._saved_state:
+            self._state_dirty = False
+            return False
+        if ts.save("files", snap):
+            self._saved_state = snap
+            self._last_state_save = now
+            self._state_dirty = False
+            return True
+        return False
+
+    def _shutdown_workers(self, grace=2.0):
+        task = self.task
+        if task is not None:
+            task.cancel.set()
+            thread = task.thread
+            if thread is not None and thread.is_alive():
+                thread.join(timeout=grace)
+            result = task.result if isinstance(task.result, dict) else {}
+            moved = result.get("moved") or []
+            if moved and self.clipboard:
+                moved_set = set(moved)
+                remaining = [path for path in self.clipboard.get("paths", [])
+                             if path not in moved_set]
+                if remaining:
+                    self.clipboard["paths"] = remaining
+                else:
+                    self.clipboard = None
+            for path in result.get("trashed") or []:
+                self.multi.discard(path)
+            if moved or result.get("trashed") or result.get("failed"):
+                self._state_dirty = True
+        thread = self._clip_thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=0.5)
+
     def run(self, scr):
         self.scr = scr
         self.theme.init()
         scr.bkgd(" ", self.theme.attr("foreground", "background"))
-        curses.curs_set(0)
+        try:
+            curses.curs_set(0)
+        except curses.error:
+            pass
         scr.keypad(True)
         scr.timeout(500)
         try:
@@ -1660,172 +2217,211 @@ class FileManager:
             curses.mouseinterval(120)
         except curses.error:
             pass
-        while self.running:
-            if time.monotonic() - self.last_mount_refresh >= 5.0:
-                self.refresh_mounts()
-            self.draw(scr)
-            to_minute = 60.0 - (time.time() % 60.0)
-            to_mounts = max(0.05, 5.0 - (time.monotonic() - self.last_mount_refresh))
-            scr.timeout(max(50, int(min(to_minute, to_mounts) * 1000)))
-            try:
-                ch = scr.getch()
-            except KeyboardInterrupt:
-                break
-            if ch == -1:
-                continue
-            h, w = scr.getmaxyx()
-            if h < 27 or w < 100:
-                if ch in (ord("q"), 27, 3):
+        try:
+            while self.running:
+                if self._poll_background():
+                    self._state_dirty = True
+                if (not self.mounts_loading and
+                        time.monotonic() - self.last_mount_refresh >= 10.0):
+                    self.refresh_mounts()
+                if self._state_dirty:
+                    self._maybe_save_state()
+                self.draw(scr)
+                if self.task is not None:
+                    timeout_ms = 50
+                elif self._has_background_work():
+                    timeout_ms = 100
+                else:
+                    to_minute = 60.0 - (time.time() % 60.0)
+                    to_mounts = max(0.05, 10.0 - (time.monotonic() - self.last_mount_refresh))
+                    timeout_ms = max(50, int(min(to_minute, to_mounts) * 1000))
+                if self._state_dirty:
+                    timeout_ms = min(timeout_ms, 200)
+                scr.timeout(timeout_ms)
+                try:
+                    ch = scr.getch()
+                except KeyboardInterrupt:
                     break
-                continue
-            if self.menu:
-                self.handle_menu_key(ch)
-                continue
-            if ch == curses.KEY_MOUSE:
-                self.handle_mouse()
-                continue
-            if ch == curses.KEY_RESIZE:
-                continue
-            if ch == 3:  # Ctrl+C
-                break
-            if ch in (ord("q"),):
-                break
-            if ch == 27:  # Esc
-                if self.filter_query:
-                    self.filter_query = ""
-                    self.refresh(select_first=True)
-                    self.set_msg("Filter cleared", "dim")
-                elif self.multi:
-                    self.multi.clear()
-                    self.set_msg("Selection cleared", "dim")
-                else:
+                if ch == -1:
+                    continue
+                self._state_dirty = True
+                if self.task is not None:
+                    if ch in (27, 3, ord("q"), ord("Q")):
+                        self.task.cancel.set()
+                    continue
+                h, w = scr.getmaxyx()
+                if h < 27 or w < 100:
+                    if ch in (ord("q"), 27, 3):
+                        break
+                    continue
+                if self.menu:
+                    self.handle_menu_key(ch)
+                    continue
+                if ch == curses.KEY_MOUSE:
+                    self.handle_mouse()
+                    continue
+                if ch == curses.KEY_RESIZE:
+                    continue
+                if ch == 3:  # Ctrl+C
                     break
-                continue
-            if ch == 9:  # Tab
-                if self.focus == "places":
-                    self.focus = "files"
-                else:
-                    self.focus = "places"
-                    self.place_idx = max(0, self.active_place_index() or 0)
-                continue
-            if ch == curses.KEY_BTAB:
-                if self.focus == "places":
-                    self.focus = "files"
-                else:
-                    self.focus = "places"
-                    self.place_idx = max(0, self.active_place_index() or 0)
-                continue
+                if ch in (ord("q"),):
+                    break
+                if ch == 27:  # Esc
+                    if self.filter_query:
+                        self.filter_query = ""
+                        self.refresh(select_first=True)
+                        self.set_msg("Filter cleared", "dim")
+                    elif self.multi:
+                        self.multi.clear()
+                        self.set_msg("Selection cleared", "dim")
+                    else:
+                        break
+                    continue
+                if ch == 9:  # Tab
+                    if self.focus == "places":
+                        self.focus = "files"
+                    else:
+                        self.focus = "places"
+                        self.place_idx = max(0, self.active_place_index() or 0)
+                    continue
+                if ch == curses.KEY_BTAB:
+                    if self.focus == "places":
+                        self.focus = "files"
+                    else:
+                        self.focus = "places"
+                        self.place_idx = max(0, self.active_place_index() or 0)
+                    continue
 
-            # sidebar keyboard navigation
-            if self.focus == "places":
+                # sidebar keyboard navigation
+                if self.focus == "places":
+                    if ch in (curses.KEY_UP, ord("k")):
+                        if self.places:
+                            self.place_idx = max(0, self.place_idx - 1)
+                        continue
+                    if ch in (curses.KEY_DOWN, ord("j")):
+                        if self.places:
+                            self.place_idx = min(len(self.places) - 1, self.place_idx + 1)
+                        continue
+                    if ch == curses.KEY_HOME:
+                        self.place_idx = 0
+                        continue
+                    if ch == curses.KEY_END:
+                        self.place_idx = max(0, len(self.places) - 1)
+                        continue
+                    if ch in (10, 13, curses.KEY_ENTER, curses.KEY_RIGHT):
+                        if self.places:
+                            self.navigate_to(self.places[self.place_idx]["path"], push=True)
+                        continue
+                    if ch in (curses.KEY_LEFT, curses.KEY_BACKSPACE, 8, 127):
+                        self.go_up()
+                        continue
+                    if ch in (ord("r"), curses.KEY_F5):
+                        self.reload_places()
+                        self.refresh_mounts()
+                        if self.refresh():
+                            self.set_msg("Refreshed", "foreground-alt")
+                        continue
+                    if ch == ord("?"):
+                        self.show_help()
+                        continue
+                    if ch == ord("y"):
+                        if self.places:
+                            self.copy_paths([self.places[self.place_idx]["path"]])
+                        continue
+                    if ch == ord("b"):
+                        self.toggle_bookmark()
+                        continue
+                    if ch == ord("d"):
+                        self.launch_ncdu()
+                        continue
+                    if ch == ord("~"):
+                        self.go_home()
+                        continue
+                    if ch in (ord("f"), ord("F")):
+                        self.focus = "files"
+                        continue
+                    # other file-pane shortcuts switch focus and act on Files
+                    self.focus = "files"
+
+                # file list navigation
                 if ch in (curses.KEY_UP, ord("k")):
-                    if self.places:
-                        self.place_idx = max(0, self.place_idx - 1)
+                    self.move_selection(-1)
                 elif ch in (curses.KEY_DOWN, ord("j")):
-                    if self.places:
-                        self.place_idx = min(len(self.places) - 1, self.place_idx + 1)
+                    self.move_selection(1)
+                elif ch == curses.KEY_PPAGE:
+                    self.move_selection(-max(1, self.list_visible_rows - 1))
+                elif ch == curses.KEY_NPAGE:
+                    self.move_selection(max(1, self.list_visible_rows - 1))
                 elif ch == curses.KEY_HOME:
-                    self.place_idx = 0
+                    self.selected = 0
+                    self.ensure_visible()
                 elif ch == curses.KEY_END:
-                    self.place_idx = max(0, len(self.places) - 1)
-                elif ch in (10, 13, curses.KEY_ENTER, curses.KEY_RIGHT):
-                    if self.places:
-                        self.navigate_to(self.places[self.place_idx]["path"], push=True)
+                    self.selected = max(0, len(self.entries) - 1)
+                    self.ensure_visible()
                 elif ch in (curses.KEY_LEFT, curses.KEY_BACKSPACE, 8, 127):
                     self.go_up()
-                elif ch in (ord("r"), curses.KEY_F5):
-                    self.refresh()
-                    self.refresh_mounts()
-                    self.reload_places()
-                elif ch == ord("?"):
-                    self.show_help()
+                elif ch in (curses.KEY_RIGHT, 10, 13, curses.KEY_ENTER, ord("l")):
+                    self.activate_entry()
+                elif ch == ord(" "):
+                    self.toggle_multi()
+                    self.move_selection(1)
+                elif ch == 1:  # Ctrl+A
+                    self.select_all()
+                elif ch == ord("/"):
+                    old = self.filter_query
+                    q = self.prompt_input("Filter folder", self.filter_query,
+                                          "Type to filter names · Enter apply · Esc cancel")
+                    if q is not None:
+                        self.filter_query = q.strip()
+                        if self.filter_query != old:
+                            self.refresh(select_first=True)
+                        self.set_msg(f"Filter: {self.filter_query}" if self.filter_query else "Filter cleared",
+                                     "foreground-alt")
+                elif ch == ord("."):
+                    self.toggle_hidden()
+                elif ch in (ord("s"),):
+                    if self.cycle_sort():
+                        self.set_msg(f"Sorted by {self.sort_key}", "foreground-alt")
+                elif ch == curses.KEY_F2:
+                    self.rename_entry()
+                elif ch == curses.KEY_F7:
+                    self.new_folder()
+                elif ch in (curses.KEY_F8, curses.KEY_DC):
+                    self.trash_targets()
+                elif ch == ord("c"):
+                    self.clipboard_set("copy")
+                elif ch == ord("x"):
+                    self.clipboard_set("cut")
+                elif ch == ord("v"):
+                    self.paste_clipboard()
                 elif ch == ord("y"):
-                    if self.places:
-                        self.copy_paths([self.places[self.place_idx]["path"]])
+                    self.copy_paths()
                 elif ch == ord("b"):
                     self.toggle_bookmark()
                 elif ch == ord("d"):
                     self.launch_ncdu()
+                elif ch in (ord("r"), curses.KEY_F5):
+                    self.reload_places()
+                    self.refresh_mounts()
+                    if self.refresh():
+                        self.set_msg("Refreshed", "foreground-alt")
                 elif ch == ord("~"):
                     self.go_home()
-                elif ch in (ord("f"), ord("F")):
-                    self.focus = "files"
-                    continue
-                # other file-pane shortcuts switch focus and act on Files
-                self.focus = "files"
-
-            # file list navigation
-            if ch in (curses.KEY_UP, ord("k")):
-                self.move_selection(-1)
-            elif ch in (curses.KEY_DOWN, ord("j")):
-                self.move_selection(1)
-            elif ch == curses.KEY_PPAGE:
-                self.move_selection(-max(1, self.list_visible_rows - 1))
-            elif ch == curses.KEY_NPAGE:
-                self.move_selection(max(1, self.list_visible_rows - 1))
-            elif ch == curses.KEY_HOME:
-                self.selected = 0
-                self.ensure_visible()
-            elif ch == curses.KEY_END:
-                self.selected = max(0, len(self.entries) - 1)
-                self.ensure_visible()
-            elif ch in (curses.KEY_LEFT, curses.KEY_BACKSPACE, 8, 127):
-                self.go_up()
-            elif ch in (curses.KEY_RIGHT, 10, 13, curses.KEY_ENTER, ord("l")):
-                self.activate_entry()
-            elif ch == ord(" "):
-                self.toggle_multi()
-                self.move_selection(1)
-            elif ch == 1:  # Ctrl+A
-                self.select_all()
-            elif ch == ord("/"):
-                old = self.filter_query
-                q = self.prompt_input("Filter folder", self.filter_query,
-                                      "Type to filter names · Enter apply · Esc cancel")
-                if q is not None:
-                    self.filter_query = q.strip()
-                    if self.filter_query != old:
-                        self.refresh(select_first=True)
-                    self.set_msg(f"Filter: {self.filter_query}" if self.filter_query else "Filter cleared",
-                                 "foreground-alt")
-            elif ch == ord("."):
-                self.toggle_hidden()
-            elif ch in (ord("s"),):
-                self.cycle_sort()
-                self.set_msg(f"Sorted by {self.sort_key}", "foreground-alt")
-            elif ch == curses.KEY_F2:
-                self.rename_entry()
-            elif ch == curses.KEY_F7:
-                self.new_folder()
-            elif ch in (curses.KEY_F8, curses.KEY_DC):
-                self.trash_targets()
-            elif ch == ord("c"):
-                self.clipboard_set("copy")
-            elif ch == ord("x"):
-                self.clipboard_set("cut")
-            elif ch == ord("v"):
-                self.paste_clipboard()
-            elif ch == ord("y"):
-                self.copy_paths()
-            elif ch == ord("b"):
-                self.toggle_bookmark()
-            elif ch == ord("d"):
-                self.launch_ncdu()
-            elif ch in (ord("r"), curses.KEY_F5):
-                self.refresh()
-                self.refresh_mounts()
-                self.reload_places()
-                self.set_msg("Refreshed", "foreground-alt")
-            elif ch == ord("~"):
-                self.go_home()
-            elif ch == ord("?"):
-                self.show_help()
-            elif ch == 3:
-                break
-            elif 49 <= ch <= 57:  # 1..9 mounts
-                mi = ch - 49
-                if mi < len(self.mounts):
-                    self.navigate_to(self.mounts[mi]["mountpoint"], push=True)
+                elif ch == ord("?"):
+                    self.show_help()
+                elif ch == 3:
+                    break
+                elif 49 <= ch <= 57:  # 1..9 mounts
+                    mi = ch - 49
+                    if mi < len(self.mounts):
+                        self.navigate_to(self.mounts[mi]["mountpoint"], push=True)
+        finally:
+            self._shutdown_workers()
+            self._maybe_save_state(force=True)
+            try:
+                curses.curs_set(0)
+            except curses.error:
+                pass
 
 
 def tt_pct_role(pct):
@@ -1845,6 +2441,7 @@ def main(scr, start_path=None):
 
 if __name__ == "__main__":
     start = sys.argv[1] if len(sys.argv) > 1 else None
+    signal.signal(signal.SIGTERM, lambda *_a: sys.exit(0))
     try:
         curses.wrapper(main, start)
     except KeyboardInterrupt:

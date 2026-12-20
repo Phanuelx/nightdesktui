@@ -8,15 +8,14 @@ changes.
 import colorsys
 import fcntl
 import json
-import math
 import os
 import re
+import select
 import signal
 import subprocess
 import sys
+import tempfile
 import time
-
-from PIL import Image
 
 HOME = os.path.expanduser("~")
 CONF = os.path.join(HOME, ".config", "polybar")
@@ -183,6 +182,7 @@ def hue_distance(a, b):
 
 
 def extract(path):
+    from PIL import Image
     image = Image.open(path).convert("RGB")
     image.thumbnail((240, 240), Image.Resampling.NEAREST)
     quant = image.quantize(colors=64, method=Image.MEDIANCUT)
@@ -354,10 +354,19 @@ def fallback():
 
 
 def write_atomic(path, content):
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        fh.write(content)
-    os.replace(tmp, path)
+    directory = os.path.dirname(path) or "."
+    fd, tmp = tempfile.mkstemp(prefix=os.path.basename(path) + ".",
+                               suffix=".tmp", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def write_palette(colors, ansi):
@@ -397,6 +406,57 @@ def write_palette(colors, ansi):
     write_atomic(COLORS_JSON, json.dumps(payload, indent=2) + "\n")
 
 
+def _pid_matches(pid, needle):
+    if pid <= 1:
+        return False
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as fh:
+            args = [a.decode("utf-8", "ignore") for a in fh.read().split(b"\0") if a]
+    except OSError:
+        return False
+    if not args:
+        return False
+    exe = os.path.basename(args[0])
+    if exe == needle:
+        return True
+    if exe.startswith("python") and len(args) > 1:
+        return os.path.basename(args[1]) == needle
+    return False
+
+
+def _pid_alive(pid):
+    try:
+        with open(f"/proc/{pid}/stat", encoding="utf-8") as fh:
+            data = fh.read()
+        return data[data.rfind(")") + 2:].split()[0] != "Z"
+    except (OSError, IndexError):
+        return False
+
+
+def _stop_pid(pid, needle, grace=1.0):
+    """SIGTERM a verified process, then escalate to SIGKILL after grace."""
+    if not _pid_matches(pid, needle):
+        return False
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        return False
+    deadline = time.monotonic() + grace
+    while time.monotonic() < deadline:
+        if not _pid_alive(pid):
+            return True
+        time.sleep(0.03)
+    if _pid_matches(pid, needle) and _pid_alive(pid):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        deadline = time.monotonic() + 0.5
+        while time.monotonic() < deadline and _pid_alive(pid):
+            time.sleep(0.02)
+    return True
+
+
 def restart_tui():
     pid = 0
     try:
@@ -405,21 +465,12 @@ def restart_tui():
     except Exception:
         pass
     if pid:
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        for _ in range(20):
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
-                break
-            time.sleep(0.05)
+        _stop_pid(pid, "polybar-tui")
     try:
         subprocess.Popen([TUI_BIN, "--daemon"], start_new_session=True,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    except Exception:
-        pass
+    except Exception as exc:
+        log(f"could not start TUI host: {exc}")
 
 
 def apply_theme(path, restart=True):
@@ -478,6 +529,14 @@ def daemon():
     lock_fd.write(str(os.getpid()))
     lock_fd.flush()
 
+    stop = {"flag": False}
+
+    def on_stop(_signum, _frame):
+        stop["flag"] = True
+
+    signal.signal(signal.SIGTERM, on_stop)
+    signal.signal(signal.SIGINT, on_stop)
+
     log("wallpaper theme watcher started")
     state = read_state()
     path = wallpaper_path()
@@ -491,18 +550,112 @@ def daemon():
     else:
         log("palette already current")
 
-    while True:
+    monitor = None
+    buf = b""
+    monitor_started = 0.0
+    next_monitor_at = 0.0
+    backoff = 1.0
+    dirty_since = None
+    last_check = time.monotonic()
+
+    def close_monitor(proc):
+        if proc is None:
+            return
         try:
-            path = wallpaper_path()
-            sig = signature(path)
-            if path and sig and sig != state.get("signature"):
-                log(f"wallpaper changed: {path}")
-                apply_theme(path, restart=True)
-                write_state(sig, path)
-                state = read_state()
-        except Exception as exc:
-            log(f"watcher error: {exc}")
-        time.sleep(2)
+            if proc.stdout is not None:
+                proc.stdout.close()
+        except Exception:
+            pass
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=0.5)
+        except Exception:
+            try:
+                proc.kill()
+                proc.wait(timeout=0.5)
+            except Exception:
+                pass
+
+    try:
+        while not stop["flag"]:
+            try:
+                now = time.monotonic()
+                if monitor is not None and monitor.poll() is not None:
+                    rc = monitor.poll()
+                    close_monitor(monitor)
+                    monitor = None
+                    if now - monitor_started < 10.0:
+                        backoff = min(30.0, max(1.0, backoff * 2))
+                    else:
+                        backoff = 1.0
+                    next_monitor_at = now + backoff
+                    log(f"xfconf monitor exited ({rc}); retry in {backoff:.0f}s")
+                if monitor is None and now >= next_monitor_at and not stop["flag"]:
+                    try:
+                        monitor = subprocess.Popen(
+                            ["xfconf-query", "-c", "xfce4-desktop", "-m"],
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, bufsize=0)
+                        buf = b""
+                        monitor_started = time.monotonic()
+                    except Exception as exc:
+                        log(f"xfconf monitor failed to start: {exc}")
+                        backoff = min(30.0, max(1.0, backoff * 2))
+                        next_monitor_at = time.monotonic() + backoff
+                        monitor = None
+
+                timeout = max(0.0, last_check + 10.0 - time.monotonic())
+                if dirty_since is not None:
+                    timeout = min(timeout, max(0.0, dirty_since + 0.25 - time.monotonic()))
+                timeout = min(timeout, 1.0)
+                if monitor is not None and monitor.stdout is not None:
+                    ready, _, _ = select.select([monitor.stdout], [], [], timeout)
+                    if ready:
+                        try:
+                            chunk = os.read(monitor.stdout.fileno(), 4096)
+                        except OSError:
+                            chunk = b""
+                        if chunk:
+                            buf += chunk
+                            while b"\n" in buf:
+                                raw, buf = buf.split(b"\n", 1)
+                                text = raw.decode("utf-8", "ignore").strip()
+                                if "/backdrop/" in text or text.endswith("last-image"):
+                                    if dirty_since is None:
+                                        dirty_since = time.monotonic()
+                        else:
+                            rc = monitor.poll()
+                            close_monitor(monitor)
+                            monitor = None
+                            now = time.monotonic()
+                            if now - monitor_started < 10.0:
+                                backoff = min(30.0, max(1.0, backoff * 2))
+                            else:
+                                backoff = 1.0
+                            next_monitor_at = now + backoff
+                            log(f"xfconf monitor closed ({rc}); retry in {backoff:.0f}s")
+                else:
+                    select.select([], [], [], timeout)
+
+                now = time.monotonic()
+                due_event = dirty_since is not None and now - dirty_since >= 0.25
+                due_fallback = now - last_check >= 10.0
+                if due_event or due_fallback:
+                    dirty_since = None
+                    last_check = now
+                    path = wallpaper_path()
+                    sig = signature(path)
+                    if path and sig and sig != state.get("signature"):
+                        log(f"wallpaper changed: {path}")
+                        apply_theme(path, restart=True)
+                        write_state(sig, path)
+                        state = read_state()
+            except Exception as exc:
+                log(f"watcher error: {exc}")
+                select.select([], [], [], 1.0)
+    finally:
+        close_monitor(monitor)
 
 
 if __name__ == "__main__":

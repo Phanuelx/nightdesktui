@@ -63,11 +63,21 @@ then
 fi
 
 missing_optional=""
-for tool in gio xdg-open ncdu ptyxis nvidia-smi nmcli xprop xfconf-query polybar-msg timedatectl; do
+for tool in gio xdg-open ncdu nvidia-smi nmcli xprop xfconf-query polybar-msg timedatectl xwininfo; do
     if ! command -v "$tool" >/dev/null 2>&1; then
         missing_optional="${missing_optional:+$missing_optional, }$tool"
     fi
 done
+
+has_terminal=0
+for tool in ptyxis xfce4-terminal gnome-terminal kgx konsole kitty alacritty wezterm foot xterm; do
+    if command -v "$tool" >/dev/null 2>&1; then
+        has_terminal=1
+    fi
+done
+if [ "$has_terminal" -eq 0 ]; then
+    missing_optional="${missing_optional:+$missing_optional, }terminal (ptyxis/xfce4-terminal/gnome-terminal/alacritty/kitty/xterm)"
+fi
 
 has_clipboard=0
 for tool in xclip xsel wl-copy; do

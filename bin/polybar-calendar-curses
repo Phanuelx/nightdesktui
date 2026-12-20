@@ -5,10 +5,20 @@ import curses
 import datetime
 import locale
 import os
+import signal
 import subprocess
+import sys
+import threading
 import time
 
 os.environ.setdefault("ESCDELAY", "50")
+_HERE = os.path.dirname(os.path.realpath(__file__))
+for _lib in (os.path.join(os.path.expanduser("~"), ".local", "lib"),
+             os.path.join(os.path.dirname(_HERE), "lib")):
+    if _lib not in sys.path:
+        sys.path.insert(0, _lib)
+import tui_state as ts  # noqa: E402
+import tui_theme as tt  # noqa: E402
 
 PAIR_WHITE = 1
 PAIR_PINK = 2
@@ -35,6 +45,13 @@ DIGITS = {
 
 
 def init_colors():
+    try:
+        _init_colors()
+    except (curses.error, ValueError):
+        pass
+
+
+def _init_colors():
     curses.start_color()
     try:
         curses.use_default_colors()
@@ -68,16 +85,19 @@ def put(scr, y, x, text, attr=0, limit=None):
         h, w = scr.getmaxyx()
         if y < 0 or y >= h or x < 0 or x >= w:
             return
+        width = max(0, w - x)
         if limit is not None:
-            text = text[:max(0, limit)]
-        scr.addnstr(y, x, text, max(0, w - x), attr)
+            width = min(width, max(0, limit))
+        text = tt.clip(str(text), width)
+        if text:
+            scr.addnstr(y, x, text, len(text), attr)
     except curses.error:
         pass
 
 
 def center(scr, y, text, attr=0):
     _h, w = scr.getmaxyx()
-    put(scr, y, max(0, (w - len(text)) // 2), text, attr)
+    put(scr, y, max(0, (w - tt.display_width(text)) // 2), text, attr)
 
 
 def system_timezone_name():
@@ -89,7 +109,26 @@ def system_timezone_name():
         return ""
 
 
-TZ_NAME = system_timezone_name()
+_TZ_LOCK = threading.Lock()
+_TZ_CACHE = {"name": "", "started": 0.0, "busy": False}
+
+
+def _cached_timezone_name():
+    now = time.monotonic()
+    with _TZ_LOCK:
+        if (not _TZ_CACHE["busy"] and
+                (not _TZ_CACHE["started"] or now - _TZ_CACHE["started"] >= 60.0)):
+            _TZ_CACHE["busy"] = True
+            _TZ_CACHE["started"] = now
+
+            def work():
+                name = system_timezone_name()
+                with _TZ_LOCK:
+                    _TZ_CACHE["name"] = name
+                    _TZ_CACHE["busy"] = False
+
+            threading.Thread(target=work, daemon=True).start()
+        return _TZ_CACHE["name"]
 
 
 def timezone_label():
@@ -97,8 +136,9 @@ def timezone_label():
     offset = now.strftime("%z")
     if offset:
         offset = offset[:3] + ":" + offset[3:]
-    if TZ_NAME:
-        return f"{TZ_NAME} {offset}".strip()
+    name = _cached_timezone_name()
+    if name:
+        return f"{name} {offset}".strip()
     zone = now.tzname() or ""
     if zone.startswith(("+", "-")):
         return offset
@@ -128,6 +168,23 @@ class CalendarPanel:
         self.year = today.year
         self.month = today.month
         self.today = today
+        saved = ts.load("calendar")
+        year, month = saved.get("year"), saved.get("month")
+        if (isinstance(year, int) and isinstance(month, int) and
+                1900 <= year <= 2200 and 1 <= month <= 12):
+            self.year, self.month = year, month
+        self._saved_state = None
+        self._last_state_save = 0.0
+
+    def _maybe_save_state(self, force=False):
+        snap = {"year": self.year, "month": self.month}
+        if not force and snap == self._saved_state:
+            return
+        if not force and time.monotonic() - self._last_state_save < 0.15:
+            return
+        if ts.save("calendar", snap):
+            self._saved_state = snap
+            self._last_state_save = time.monotonic()
 
     def draw_clock(self, scr, now):
         text = now.strftime("%H:%M")
@@ -165,106 +222,149 @@ class CalendarPanel:
                             cp(PAIR_SEL, curses.A_BOLD))
 
     def draw_settings(self, scr):
-        h, w = scr.getmaxyx()
-        scr.erase()
-        info = timedate_info()
-        now = datetime.datetime.now().astimezone()
-        tz = info.get("Timezone") or timezone_label()
-        ntp_sync = info.get("NTPSynchronized", "?")
-        ntp_service = info.get("NTP", "?")
-        rtc_local = info.get("LocalRTC", "?")
-        box_w = min(w - 4, 56)
-        x0 = max(2, (w - box_w) // 2)
-        y0 = max(2, (h - 12) // 2)
-        title = "─ Time settings "
-        top = "┌" + title + "─" * max(0, box_w - 2 - len(title)) + "┐"
+        results = []
 
-        def row(label, value):
-            text = f"{label:<12}: {value}"
-            return "│ " + text[:box_w - 4].ljust(box_w - 4) + " │"
+        def work():
+            results.append(timedate_info())
 
-        lines = [
-            top,
-            row("Time zone", tz),
-            row("NTP sync", ntp_sync),
-            row("NTP service", ntp_service),
-            row("RTC local", rtc_local),
-            "│ " + " " * (box_w - 4) + " │",
-            row("Local time", now.strftime("%Y-%m-%d %H:%M:%S %Z")),
-            "│ " + " " * (box_w - 4) + " │",
-            "│ " + "Change with timedatectl in a terminal.".ljust(box_w - 4)[:box_w - 4] + " │",
-            "└" + "─" * (box_w - 2) + "┘",
-        ]
-        for i, line in enumerate(lines):
-            put(scr, y0 + i, x0, line,
-                cp(PAIR_PINK if i in (0, len(lines) - 1) else PAIR_WHITE))
-        put(scr, y0 + len(lines) + 1, x0,
-            "Press any key to return", cp(PAIR_DIM))
-        scr.refresh()
-        scr.timeout(-1)
+        threading.Thread(target=work, daemon=True).start()
+
+        def draw_frame(info):
+            h, w = scr.getmaxyx()
+            scr.erase()
+            box_w = min(w - 4, 56)
+            x0 = max(2, (w - box_w) // 2)
+            y0 = max(2, (h - 12) // 2)
+            title = "─ Time settings "
+            top = "┌" + title + "─" * max(0, box_w - 2 - len(title)) + "┐"
+            if info is None:
+                lines = [
+                    top,
+                    "│ " + "Loading settings...".ljust(box_w - 4) + " │",
+                    "└" + "─" * (box_w - 2) + "┘",
+                ]
+                for i, line in enumerate(lines):
+                    put(scr, y0 + i, x0, line,
+                        cp(PAIR_PINK if i in (0, len(lines) - 1) else PAIR_WHITE))
+                put(scr, y0 + len(lines) + 1, x0,
+                    "Press Esc to cancel", cp(PAIR_DIM))
+                scr.refresh()
+                return
+            now = datetime.datetime.now().astimezone()
+            tz = info.get("Timezone") or timezone_label()
+            ntp_sync = info.get("NTPSynchronized", "?")
+            ntp_service = info.get("NTP", "?")
+            rtc_local = info.get("LocalRTC", "?")
+
+            def row(label, value):
+                text = f"{label:<12}: {value}"
+                return "│ " + text[:box_w - 4].ljust(box_w - 4) + " │"
+
+            lines = [
+                top,
+                row("Time zone", tz),
+                row("NTP sync", ntp_sync),
+                row("NTP service", ntp_service),
+                row("RTC local", rtc_local),
+                "│ " + " " * (box_w - 4) + " │",
+                row("Local time", now.strftime("%Y-%m-%d %H:%M:%S %Z")),
+                "│ " + " " * (box_w - 4) + " │",
+                "│ " + "Change with timedatectl in a terminal.".ljust(box_w - 4)[:box_w - 4] + " │",
+                "└" + "─" * (box_w - 2) + "┘",
+            ]
+            for i, line in enumerate(lines):
+                put(scr, y0 + i, x0, line,
+                    cp(PAIR_PINK if i in (0, len(lines) - 1) else PAIR_WHITE))
+            put(scr, y0 + len(lines) + 1, x0,
+                "Press any key to return", cp(PAIR_DIM))
+            scr.refresh()
+
+        scr.timeout(50)
         try:
+            while not results:
+                draw_frame(None)
+                ch = scr.getch()
+                if ch in (27, ord("q"), ord("Q")):
+                    return
+            info = results[0] or {}
+            if not info:
+                timezone_label()
+            draw_frame(info)
+            scr.timeout(-1)
             scr.getch()
         finally:
-            scr.timeout(-1)
+            try:
+                scr.timeout(-1)
+            except curses.error:
+                pass
 
     def run(self, scr):
         init_colors()
         scr.bkgd(" ", cp(PAIR_BG))
-        curses.curs_set(0)
+        try:
+            curses.curs_set(0)
+        except curses.error:
+            pass
         scr.keypad(True)
-        while True:
-            self.today = datetime.date.today()
-            now = datetime.datetime.now()
-            h, w = scr.getmaxyx()
-            scr.erase()
-            undersized = h < 21 or w < 44
-            if undersized:
-                put(scr, 1, 2, "Terminal too small", cp(PAIR_PINK, curses.A_BOLD))
-                scr.refresh()
-            else:
-                put(scr, 0, 1, " Date & Time", cp(PAIR_PINK, curses.A_BOLD))
-                tz = timezone_label()
-                put(scr, 0, max(1, w - len(tz) - 1), tz, cp(PAIR_DIM))
-                self.draw_clock(scr, now)
-                self.draw_calendar(scr)
-                put(scr, h - 3, 0, "─" * w, cp(PAIR_DIM))
-                hint = " ←/→ month  ↑/↓ year  Home  s set  q quit"
-                put(scr, h - 2, 1, hint, cp(PAIR_DIM))
-                scr.refresh()
+        try:
+            while True:
+                self._maybe_save_state()
+                self.today = datetime.date.today()
+                now = datetime.datetime.now()
+                h, w = scr.getmaxyx()
+                scr.erase()
+                undersized = h < 21 or w < 44
+                if undersized:
+                    put(scr, 1, 2, "Terminal too small", cp(PAIR_PINK, curses.A_BOLD))
+                    scr.refresh()
+                else:
+                    put(scr, 0, 1, " Date & Time", cp(PAIR_PINK, curses.A_BOLD))
+                    tz = tt.fit(timezone_label(), max(1, w - 15))
+                    put(scr, 0, max(1, w - tt.display_width(tz) - 1), tz, cp(PAIR_DIM))
+                    self.draw_clock(scr, now)
+                    self.draw_calendar(scr)
+                    put(scr, h - 3, 0, "─" * w, cp(PAIR_DIM))
+                    hint = " ←/→ month  ↑/↓ year  Home  s set  q quit"
+                    put(scr, h - 2, 1, tt.fit(hint, w - 2), cp(PAIR_DIM))
+                    scr.refresh()
 
-            current = datetime.datetime.now()
-            scr.timeout(max(1, 1000 - current.microsecond // 1000))
-            ch = scr.getch()
-            if ch == -1:
-                continue
-            if ch == 27 or ch in (ord("q"), ord("Q")):
-                return
-            if undersized:
-                continue
-            if ch in (ord("s"), ord("S")):
-                self.draw_settings(scr)
-                continue
-            if ch == curses.KEY_LEFT:
-                self.month -= 1
-                if self.month < 1:
-                    self.month = 12
+                current = datetime.datetime.now()
+                scr.timeout(max(1, 1000 - current.microsecond // 1000))
+                ch = scr.getch()
+                if ch == -1:
+                    continue
+                if ch == 27 or ch in (ord("q"), ord("Q")):
+                    return
+                if undersized:
+                    continue
+                if ch in (ord("s"), ord("S")):
+                    self.draw_settings(scr)
+                    continue
+                if ch == curses.KEY_LEFT:
+                    self.month -= 1
+                    if self.month < 1:
+                        self.month = 12
+                        self.year -= 1
+                elif ch == curses.KEY_RIGHT:
+                    self.month += 1
+                    if self.month > 12:
+                        self.month = 1
+                        self.year += 1
+                elif ch == curses.KEY_UP:
                     self.year -= 1
-            elif ch == curses.KEY_RIGHT:
-                self.month += 1
-                if self.month > 12:
-                    self.month = 1
+                elif ch == curses.KEY_DOWN:
                     self.year += 1
-            elif ch == curses.KEY_UP:
-                self.year -= 1
-            elif ch == curses.KEY_DOWN:
-                self.year += 1
-            elif ch == curses.KEY_HOME:
-                self.year = self.today.year
-                self.month = self.today.month
+                elif ch == curses.KEY_HOME:
+                    self.year = self.today.year
+                    self.month = self.today.month
+                self._maybe_save_state()
+        finally:
+            self._maybe_save_state(force=True)
 
 
 if __name__ == "__main__":
     locale.setlocale(locale.LC_ALL, "")
+    signal.signal(signal.SIGTERM, lambda *_a: sys.exit(0))
     try:
         curses.wrapper(lambda scr: CalendarPanel().run(scr))
     except KeyboardInterrupt:

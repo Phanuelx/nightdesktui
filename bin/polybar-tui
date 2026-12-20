@@ -6,6 +6,7 @@ calendar, dashboard and files views are switched over a Unix socket.
 """
 import json
 import os
+import re
 import socket
 import sys
 import time
@@ -131,9 +132,11 @@ if __name__ == "__main__" and "--daemon" not in sys.argv:
         sys.exit(0)
 
 import atexit
+import errno
 import fcntl
 import signal
 import subprocess
+import threading
 
 import gi
 
@@ -141,7 +144,7 @@ gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
 gi.require_version("Pango", "1.0")
 gi.require_version("Vte", "2.91")
-from gi.repository import Gdk, Gio, GLib, Gtk, Pango, Vte
+from gi.repository import Gdk, GLib, Gtk, Pango, Vte
 
 CSS = f"""
 window {{
@@ -182,6 +185,166 @@ def rgba(value):
     return color
 
 
+PANEL_MARGIN = 6
+DEFAULT_BOTTOM_INSET = 34
+_INSET_CACHE = {
+    "at": 0.0, "key": None, "value": (0, DEFAULT_BOTTOM_INSET),
+    "busy": False, "lock": threading.Lock(),
+}
+
+
+def _env_int(name):
+    value = os.environ.get(name)
+    if value is None:
+        return None
+    try:
+        return max(0, int(value))
+    except ValueError:
+        return None
+
+
+def _detect_insets(geo, screen_size):
+    tx, ty, tw, th = geo
+    top = bottom = 0
+    found = False
+    try:
+        res = subprocess.run(["xwininfo", "-root", "-tree"],
+                             capture_output=True, text=True,
+                             timeout=0.5, check=False)
+        for line in res.stdout.splitlines():
+            if '("polybar" "polybar")' not in line.lower():
+                continue
+            match = re.search(r"(\d+)x(\d+)\+(-?\d+)\+(-?\d+)", line)
+            if not match:
+                continue
+            bw, bh, bx, by = (int(v) for v in match.groups())
+            if bx + bw <= tx or bx >= tx + tw:
+                continue
+            if not (ty <= by and by + bh <= ty + th):
+                continue
+            found = True
+            if by < ty + th // 2:
+                top = max(top, by - ty + bh)
+            else:
+                bottom = max(bottom, ty + th - by)
+    except Exception:
+        pass
+    if not found:
+        try:
+            res = subprocess.run(["xprop", "-root", "_NET_WORKAREA"],
+                                 capture_output=True, text=True,
+                                 timeout=0.4, check=False)
+            text = res.stdout.split("=", 1)[-1]
+            nums = [int(v) for v in text.replace(",", " ").split()]
+            sw, sh = screen_size
+            if (len(nums) >= 4 and tx == 0 and ty == 0 and
+                    tw == sw and th == sh):
+                wa_top = max(0, nums[1])
+                wa_bottom = max(0, sh - (nums[1] + nums[3]))
+                if wa_top or wa_bottom:
+                    top, bottom = wa_top, wa_bottom
+                    found = True
+        except Exception:
+            pass
+    if not found:
+        top, bottom = 0, DEFAULT_BOTTOM_INSET
+    return top, bottom
+
+
+def panel_insets(target, on_refresh=None):
+    """Cached bar insets. Detection runs off the GTK thread."""
+    key = (target.x, target.y, target.width, target.height)
+    now = time.monotonic()
+    start = False
+    with _INSET_CACHE["lock"]:
+        if _INSET_CACHE["key"] == key:
+            top, bottom = _INSET_CACHE["value"]
+            stale = now - _INSET_CACHE["at"] >= 5.0
+        else:
+            top, bottom = 0, DEFAULT_BOTTOM_INSET
+            stale = True
+        if stale and not _INSET_CACHE["busy"]:
+            _INSET_CACHE["busy"] = True
+            start = True
+    if start:
+        try:
+            screen = Gdk.Screen.get_default()
+            screen_size = (screen.get_width(), screen.get_height())
+        except Exception:
+            screen_size = (target.width, target.height)
+
+        def work():
+            try:
+                result = _detect_insets(key, screen_size)
+            except Exception:
+                result = (0, DEFAULT_BOTTOM_INSET)
+            with _INSET_CACHE["lock"]:
+                _INSET_CACHE.update({
+                    "at": time.monotonic(), "key": key,
+                    "value": result, "busy": False,
+                })
+            if on_refresh is not None:
+                GLib.idle_add(on_refresh)
+
+        threading.Thread(target=work, daemon=True).start()
+    env_top = _env_int("POLYBAR_TUI_TOP_GAP")
+    env_bottom = _env_int("POLYBAR_TUI_BOTTOM_GAP")
+    if env_top is not None:
+        top = env_top
+    if env_bottom is not None:
+        bottom = env_bottom
+    return top, bottom
+
+
+def _proc_info(pid):
+    try:
+        with open(f"/proc/{pid}/stat", encoding="utf-8") as fh:
+            data = fh.read()
+        rest = data[data.rfind(")") + 2:].split()
+        if len(rest) < 20:
+            return None, None
+        return rest[0], rest[19]
+    except (OSError, IndexError):
+        return None, None
+
+
+def _pid_alive_exact(pid, start=""):
+    if not pid or pid <= 1:
+        return False
+    state, started = _proc_info(pid)
+    if state is None or state == "Z":
+        return False
+    if start and started != start:
+        return False
+    return True
+
+
+def _proc_starttime(pid):
+    return _proc_info(pid)[1] or ""
+
+
+def stop_pid(pid, start="", grace=2.5):
+    if not _pid_alive_exact(pid, start):
+        return
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        return
+    deadline = time.monotonic() + grace
+    while time.monotonic() < deadline:
+        if not _pid_alive_exact(pid, start):
+            return
+        time.sleep(0.02)
+    if _pid_alive_exact(pid, start):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        deadline = time.monotonic() + 0.5
+        while time.monotonic() < deadline and _pid_alive_exact(pid, start):
+            time.sleep(0.02)
+
+
 class TuiHost:
     def __init__(self):
         self.win = None
@@ -194,10 +357,23 @@ class TuiHost:
         self.last_hidden_kind = None
         self.current_kind = None
         self.child_pid = None
+        self.child_start = ""
         self.expect_child = False
         self.pending_extra = None
         self.show_gen = 0
+        self.pending_pids = {}
         self.build()
+        self._warm_insets()
+
+    def _warm_insets(self):
+        try:
+            display = Gdk.Display.get_default()
+            monitor = display.get_primary_monitor()
+            geom = monitor.get_geometry() if monitor is not None else None
+            if geom is not None:
+                panel_insets(geom)
+        except Exception:
+            pass
 
     def build(self):
         self.win = Gtk.Window()
@@ -231,17 +407,42 @@ class TuiHost:
         self.win.connect("destroy", lambda *_a: Gtk.main_quit())
 
     # Terminal setup
-    def destroy_terminal(self):
+    def _terminate_async(self, pid, start=""):
+        if not pid:
+            return
+        if not start:
+            start = _proc_starttime(pid)
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            return
+        self.pending_pids[pid] = start
+
+        def escalate(pid=pid, start=start):
+            self.pending_pids.pop(pid, None)
+            if _pid_alive_exact(pid, start):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+            return False
+
+        GLib.timeout_add(2500, escalate)
+
+    def destroy_terminal(self, blocking=False):
         term = self.term
         self.expect_child = False
         pid = self.child_pid
+        start = self.child_start
         self.child_pid = None
+        self.child_start = ""
         self.term = None
         if pid:
-            try:
-                os.kill(pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
+            if blocking:
+                stop_pid(pid, start)
+                self.pending_pids.pop(pid, None)
+            else:
+                self._terminate_async(pid, start)
         if term is not None:
             try:
                 self.term_box.remove(term)
@@ -252,8 +453,8 @@ class TuiHost:
     def make_terminal(self, kind):
         cfg = KINDS[kind]
         term = Vte.Terminal()
-        term.set_font(Pango.FontDescription.from_string(
-            "BlexMono Nerd Font 11"))
+        font = os.environ.get("POLYBAR_TUI_FONT", "BlexMono Nerd Font 11")
+        term.set_font(Pango.FontDescription.from_string(font))
         term.set_colors(rgba(PANEL_FG), rgba(PANEL_BG),
                         [rgba(c) for c in ANSI])
         try:
@@ -308,11 +509,7 @@ class TuiHost:
 
     def on_spawn(self, term, pid, error, _user_data):
         if term is not self.term:
-            if pid:
-                try:
-                    os.kill(pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
+            self._terminate_async(pid)
             return
         if error:
             self.expect_child = False
@@ -320,68 +517,93 @@ class TuiHost:
                 self.term.feed(f"\r\nFailed to start TUI: {error}\r\n")
             except Exception:
                 pass
+            if self.focused:
+                self.ready = True
             return
         if not self.expect_child:
-            try:
-                os.kill(pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
+            self._terminate_async(pid)
             return
         self.child_pid = pid
+        self.child_start = _proc_starttime(pid)
+        if self.focused:
+            self.ready = True
 
     def on_child_exited(self, term, _status):
         if term is not self.term:
             return
         self.child_pid = None
+        self.child_start = ""
         self.expect_child = False
         if self.visible:
             self.hide()
 
     # Panel lifecycle
     def position(self):
+        if not self.current_kind:
+            return False
         cfg = KINDS[self.current_kind]
         display = Gdk.Display.get_default()
-        target = None
-        for i in range(display.get_n_monitors()):
-            geo = display.get_monitor(i).get_geometry()
-            if target is None or geo.y > target.y:
-                target = geo
+        monitor = display.get_primary_monitor()
+        if monitor is not None:
+            target = monitor.get_geometry()
+        else:
+            target = None
+            for i in range(display.get_n_monitors()):
+                geom = display.get_monitor(i).get_geometry()
+                if target is None or geom.y > target.y:
+                    target = geom
         if target is None:
             return False
-        width = cfg["width"]
-        height = cfg["height"]
+        top_inset, bottom_inset = panel_insets(target, self.position)
+        avail_w = max(1, target.width - PANEL_MARGIN * 2)
+        avail_h = max(1, target.height - top_inset - bottom_inset - PANEL_MARGIN * 2)
+        width = min(cfg["width"], avail_w)
+        height = min(cfg["height"], avail_h)
+        self.win.resize(width, height)
         if cfg["anchor"] == "left":
-            x = target.x + 8
+            x = target.x + PANEL_MARGIN
         elif cfg["anchor"] == "center":
             x = target.x + (target.width - width) // 2
         else:
-            x = target.x + target.width - width - 8
-        y = target.y + target.height - 34 - height - 6
-        x = max(target.x + 8, x)
-        y = max(target.y + 8, y)
-        self.win.move(x, y)
-        return False
+            x = target.x + target.width - width - PANEL_MARGIN
+        y = target.y + target.height - bottom_inset - height - PANEL_MARGIN
 
-    def _mark_ready(self, generation):
-        if generation == self.show_gen:
-            self.ready = True
+        def clamp(value, low, high):
+            if high < low:
+                return low
+            return max(low, min(value, high))
+
+        x = clamp(x, target.x + PANEL_MARGIN,
+                  target.x + target.width - width - PANEL_MARGIN)
+        y = clamp(y, target.y + top_inset + PANEL_MARGIN,
+                  target.y + target.height - bottom_inset - height - PANEL_MARGIN)
+        self.win.move(x, y)
         return False
 
     def _focus_terminal(self):
         if self.term is not None:
             self.win.present()
             self.term.grab_focus()
+            if self.child_pid is not None:
+                self.ready = True
         return False
 
     def _raise_above(self):
         try:
             wid = self.win.get_window().get_xid()
-            subprocess.run([X11_ABOVE, hex(wid)],
-                           stdout=subprocess.DEVNULL,
-                           stderr=subprocess.DEVNULL,
-                           timeout=2, check=False)
         except Exception:
-            pass
+            return False
+
+        def work():
+            try:
+                subprocess.run([X11_ABOVE, hex(wid)],
+                               stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL,
+                               timeout=2, check=False)
+            except Exception:
+                pass
+
+        threading.Thread(target=work, daemon=True).start()
         return False
 
     def show_kind(self, kind, force=False, extra=None):
@@ -393,8 +615,11 @@ class TuiHost:
         cfg = KINDS[kind]
         self.current_kind = kind
         self.pending_extra = extra
+        self.visible = True
+        self.ready = False
+        self.focused = False
+        self.hidden_at = 0.0
         self.win.set_title(cfg["title"])
-        self.win.resize(cfg["width"], cfg["height"])
         self.destroy_terminal()
         self.make_terminal(kind)
         self.win.show_all()
@@ -402,13 +627,7 @@ class TuiHost:
         self.win.present()
         self.term.grab_focus()
         self.spawn_child()
-        self.visible = True
-        self.ready = False
-        self.focused = False
-        self.hidden_at = 0.0
         self.show_gen += 1
-        generation = self.show_gen
-        GLib.timeout_add(450, lambda: self._mark_ready(generation))
         GLib.idle_add(self.position)
         GLib.timeout_add(80, self.position)
         GLib.timeout_add(120, self._focus_terminal)
@@ -443,6 +662,8 @@ class TuiHost:
 
     def on_focus_in(self, _win, _event):
         self.focused = True
+        if self.child_pid is not None:
+            self.ready = True
         return False
 
     def on_focus_out(self, _win, _event):
@@ -473,6 +694,12 @@ def acquire_lock():
 
 def run(initial_kind, daemon_mode, initial_extra=None):
     lock_fd = acquire_lock()
+    if lock_fd is None and daemon_mode:
+        for _ in range(10):
+            time.sleep(0.05)
+            lock_fd = acquire_lock()
+            if lock_fd is not None:
+                break
     if lock_fd is None:
         if not daemon_mode:
             for _ in range(10):
@@ -493,42 +720,157 @@ def run(initial_kind, daemon_mode, initial_extra=None):
         pass
 
     server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    server.bind(SOCKET)
+    old_umask = os.umask(0o177)
+    try:
+        server.bind(SOCKET)
+    finally:
+        os.umask(old_umask)
     os.chmod(SOCKET, 0o600)
-    server.listen(5)
+    server.listen(8)
     server.setblocking(False)
 
     host = TuiHost()
     if not daemon_mode:
         host.show_kind(initial_kind, force=True, extra=initial_extra)
 
+    def handle_message(data):
+        text = data.decode("utf-8", "ignore").strip()
+        if not text:
+            return
+        if text.startswith("{"):
+            try:
+                msg = json.loads(text)
+            except Exception:
+                msg = {}
+            if msg.get("cmd") == "open" and msg.get("kind") in KINDS:
+                host.open_kind(msg["kind"], extra=msg.get("path"))
+            elif msg.get("cmd") == "toggle" and msg.get("kind") in KINDS:
+                host.toggle(msg["kind"])
+            return
+        parts = text.split()
+        if len(parts) == 2 and parts[0] == "toggle" and parts[1] in KINDS:
+            host.toggle(parts[1])
+        elif text == "quit":
+            Gtk.main_quit()
+
+    clients = {"active": 0}
+    accept_state = {"id": 0, "retry": 0}
+
+    def schedule_accept_retry():
+        if accept_state["retry"]:
+            return
+
+        def retry():
+            accept_state["retry"] = 0
+            install_accept_watch()
+            return False
+
+        accept_state["retry"] = GLib.timeout_add(500, retry)
+
+    def install_accept_watch():
+        if accept_state["id"]:
+            return
+        accept_state["id"] = GLib.io_add_watch(
+            server.fileno(), GLib.PRIORITY_DEFAULT, GLib.IO_IN, on_accept)
+
     def on_accept(_fd, _condition):
         try:
             conn, _addr = server.accept()
-            conn.settimeout(0.2)
-            data = conn.recv(4096).decode(errors="ignore").strip()
-            conn.close()
-            if data.startswith("{"):
-                try:
-                    msg = json.loads(data)
-                except Exception:
-                    msg = {}
-                if msg.get("cmd") == "open" and msg.get("kind") in KINDS:
-                    host.open_kind(msg["kind"], extra=msg.get("path"))
+        except BlockingIOError:
+            return True
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
                 return True
-            parts = data.split()
-            if len(parts) == 2 and parts[0] == "toggle" and parts[1] in KINDS:
-                host.toggle(parts[1])
-            elif data == "quit":
-                Gtk.main_quit()
-        except Exception:
-            pass
+            accept_state["id"] = 0
+            schedule_accept_retry()
+            return False
+        if clients["active"] >= 32:
+            try:
+                conn.close()
+            except OSError:
+                pass
+            return True
+        clients["active"] += 1
+        conn.setblocking(False)
+        state = {"watch": 0, "timeout": 0, "closed": False}
+        buf = bytearray()
+
+        def close_conn():
+            if state["closed"]:
+                return
+            state["closed"] = True
+            clients["active"] = max(0, clients["active"] - 1)
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+        def clear_timeout():
+            if state["timeout"]:
+                GLib.source_remove(state["timeout"])
+                state["timeout"] = 0
+
+        def finish_from_read():
+            clear_timeout()
+            if buf:
+                handle_message(bytes(buf).split(b"\n", 1)[0])
+            close_conn()
+            state["watch"] = 0
+            return False
+
+        def finish_from_timeout():
+            state["timeout"] = 0
+            if state["watch"]:
+                GLib.source_remove(state["watch"])
+                state["watch"] = 0
+            if buf:
+                handle_message(bytes(buf).split(b"\n", 1)[0])
+            close_conn()
+            return False
+
+        def on_readable(_fd, condition):
+            try:
+                chunk = conn.recv(4096)
+            except BlockingIOError:
+                return True
+            except OSError:
+                state["watch"] = 0
+                return finish_from_read()
+            if not chunk:
+                state["watch"] = 0
+                return finish_from_read()
+            buf.extend(chunk)
+            if len(buf) > 65536:
+                state["watch"] = 0
+                return finish_from_read()
+            if b"\n" in buf:
+                state["watch"] = 0
+                return finish_from_read()
+            return True
+
+        state["watch"] = GLib.io_add_watch(
+            conn.fileno(), GLib.PRIORITY_DEFAULT,
+            GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR | GLib.IO_NVAL,
+            on_readable)
+        state["timeout"] = GLib.timeout_add(1500, finish_from_timeout)
         return True
 
-    GLib.io_add_watch(server.fileno(), GLib.IO_IN, on_accept)
+    install_accept_watch()
+
+    cleaned = {"done": False}
 
     def cleanup():
-        host.destroy_terminal()
+        if cleaned["done"]:
+            return
+        cleaned["done"] = True
+        if host.term is not None or host.child_pid:
+            stop_pid(host.child_pid, host.child_start)
+            host.child_pid = None
+            host.child_start = ""
+        for pid, start in list(host.pending_pids.items()):
+            stop_pid(pid, start)
+        host.pending_pids.clear()
+        host.destroy_terminal(blocking=True)
         try:
             server.close()
         except Exception:
