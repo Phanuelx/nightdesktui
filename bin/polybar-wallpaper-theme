@@ -22,6 +22,9 @@ CONF = os.path.join(HOME, ".config", "polybar")
 COLORS_INI = os.path.join(CONF, "colors.ini")
 COLORS_SH = os.path.join(CONF, "colors.sh")
 COLORS_JSON = os.path.join(CONF, "colors.json")
+PTYXIS_HOME = os.path.join(HOME, ".local", "share", "org.gnome.Ptyxis")
+PTYXIS_PALETTES = os.path.join(PTYXIS_HOME, "palettes")
+PTYXIS_PALETTE = os.path.join(PTYXIS_PALETTES, "Night Desk.palette")
 STATE = os.path.join(HOME, ".cache", "polybar-wallpaper-theme.state")
 LOCK = os.path.join(HOME, ".cache", "polybar-wallpaper-theme.lock")
 LOG = os.path.join(HOME, ".cache", "polybar-wallpaper-theme.log")
@@ -404,6 +407,36 @@ def write_palette(colors, ansi):
         "ansi": ansi,
     }
     write_atomic(COLORS_JSON, json.dumps(payload, indent=2) + "\n")
+    write_ptyxis_palette(colors, ansi)
+
+
+def write_ptyxis_palette(colors, ansi):
+    if not os.path.isdir(PTYXIS_HOME):
+        return
+    os.makedirs(PTYXIS_PALETTES, exist_ok=True)
+
+    def upper(value):
+        return str(value).upper()
+
+    lines = [
+        "[Palette]",
+        "Name=Night Desk",
+        f"Background={upper(colors['background'])}",
+        f"Foreground={upper(colors['foreground'])}",
+        f"TitlebarBackground={upper(colors['surface'])}",
+        f"TitlebarForeground={upper(colors['foreground'])}",
+        f"Cursor={upper(colors['pink'])}",
+        f"BellForeground={upper(colors['background'])}",
+        f"BellBackground={upper(colors['pink'])}",
+        f"SuperuserForeground={upper(colors['background'])}",
+        f"SuperuserBackground={upper(colors['rose'])}",
+        f"RemoteForeground={upper(colors['background'])}",
+        f"RemoteBackground={upper(colors['sky'])}",
+    ]
+    for index, value in enumerate(ansi[:16]):
+        lines.append(f"Color{index}={upper(value)}")
+    lines.append("")
+    write_atomic(PTYXIS_PALETTE, "\n".join(lines))
 
 
 def _pid_matches(pid, needle):

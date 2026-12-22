@@ -331,6 +331,12 @@ one output:
 POLYBAR_THEME_MONITOR=HDMI-0 ~/.local/bin/polybar-wallpaper-theme --once
 ```
 
+When Ptyxis is present (`~/.local/share/org.gnome.Ptyxis`), the palette helper
+also refreshes `~/.local/share/org.gnome.Ptyxis/palettes/Night Desk.palette`
+with the same background, foreground, ANSI colors and titlebar colors. Select
+`Night Desk` as the palette in the Ptyxis profile; the terminal then matches
+the bar, TUI panel and Files.
+
 ## Tests
 
 The test suite covers theme and width helpers, file operations, async
