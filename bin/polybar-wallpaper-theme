@@ -418,23 +418,25 @@ def write_ptyxis_palette(colors, ansi):
     def upper(value):
         return str(value).upper()
 
+    terminal_bg = "#000000"
     lines = [
         "[Palette]",
         "Name=Night Desk",
-        f"Background={upper(colors['background'])}",
+        f"Background={terminal_bg}",
         f"Foreground={upper(colors['foreground'])}",
         f"TitlebarBackground={upper(colors['surface'])}",
         f"TitlebarForeground={upper(colors['foreground'])}",
         f"Cursor={upper(colors['pink'])}",
-        f"BellForeground={upper(colors['background'])}",
+        f"BellForeground={terminal_bg}",
         f"BellBackground={upper(colors['pink'])}",
-        f"SuperuserForeground={upper(colors['background'])}",
+        f"SuperuserForeground={terminal_bg}",
         f"SuperuserBackground={upper(colors['rose'])}",
-        f"RemoteForeground={upper(colors['background'])}",
+        f"RemoteForeground={terminal_bg}",
         f"RemoteBackground={upper(colors['sky'])}",
     ]
     for index, value in enumerate(ansi[:16]):
-        lines.append(f"Color{index}={upper(value)}")
+        color = terminal_bg if index == 0 else upper(value)
+        lines.append(f"Color{index}={color}")
     lines.append("")
     write_atomic(PTYXIS_PALETTE, "\n".join(lines))
 

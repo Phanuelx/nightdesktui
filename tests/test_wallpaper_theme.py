@@ -52,7 +52,8 @@ class TerminalPaletteTests(unittest.TestCase):
         with open(path, encoding="utf-8") as fh:
             text = fh.read()
         self.assertIn("Name=Night Desk", text)
-        self.assertIn("Background=" + colors["background"].upper(), text)
+        self.assertIn("Background=#000000", text)
+        self.assertIn("Color0=#000000", text)
         self.assertIn("TitlebarBackground=" + colors["surface"].upper(), text)
         self.assertIn("Color13=" + colors["pink"].upper(), text)
         self.assertIn("Color15=#FFFFFF", text)
