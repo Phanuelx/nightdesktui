@@ -1,0 +1,983 @@
+#!/usr/bin/env python3
+"""Simple NetworkManager Wi-Fi manager hosted in the Polybar TUI panel."""
+import curses
+import locale
+import os
+import signal
+import sys
+import threading
+import time
+
+os.environ.setdefault("ESCDELAY", "25")
+HOME = os.path.expanduser("~")
+_HERE = os.path.dirname(os.path.realpath(__file__))
+for _lib in (os.path.join(HOME, ".local", "lib"),
+             os.path.join(os.path.dirname(_HERE), "lib")):
+    if _lib not in sys.path:
+        sys.path.insert(0, _lib)
+
+import tui_theme as tt  # noqa: E402
+import tui_wifi as wifi  # noqa: E402
+
+WIFI_ICON = "\uf1eb"
+LOCK_ICON = "\uf023"
+CHECK_ICON = "\uf00c"
+REFRESH_ICON = "\uf021"
+POWER_ICON = "\uf011"
+SPINNER = "|/-\\"
+
+
+def pct_role(signal):
+    if signal is None:
+        return "dim"
+    if signal >= 70:
+        return "green"
+    if signal >= 40:
+        return "amber"
+    return "red"
+
+
+def entry_key(entry):
+    if entry is None:
+        return None
+    if entry.get("uuid"):
+        return "uuid:" + entry["uuid"]
+    return "ssid:" + entry.get("ssid", "")
+
+
+class Task:
+    def __init__(self, label, worker, on_done):
+        self.label = label
+        self.worker = worker
+        self.on_done = on_done
+        self.done = False
+        self.result = None
+        self.error = None
+        self.thread = None
+
+    def start(self):
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _run(self):
+        try:
+            self.result = self.worker()
+        except Exception as exc:
+            self.error = exc
+        finally:
+            self.done = True
+
+
+class WifiApp:
+    def __init__(self):
+        self.theme = tt.Theme()
+        self.scr = None
+        self.state = {
+            "ok": True, "error": "", "radio": False, "device": "",
+            "connection": "", "ip": "", "entries": [],
+        }
+        self.entries = []
+        self.selected = 0
+        self.scroll = 0
+        self.loading = False
+        self.load_lock = threading.Lock()
+        self.load_results = []
+        self.task = None
+        self.msg = ""
+        self.msg_role = "foreground-alt"
+        self.running = True
+        self._start_load(rescan=False)
+
+    # background work
+    def _start_load(self, rescan=False):
+        if self.loading:
+            return False
+        self.loading = True
+        key = entry_key(self.selected_entry())
+        self.load_results = []
+
+        def work():
+            result = wifi.collect_state(rescan=rescan)
+            with self.load_lock:
+                self.load_results.append((result, key))
+
+        threading.Thread(target=work, daemon=True).start()
+        return True
+
+    def _poll_load(self):
+        with self.load_lock:
+            results = self.load_results
+            self.load_results = []
+        changed = False
+        for state, key in results:
+            self.loading = False
+            self._apply_state(state, key)
+            changed = True
+        return changed
+
+    def _apply_state(self, state, key):
+        self.state = state
+        self.entries = list(state.get("entries", []))
+        if not state.get("ok", True):
+            self.set_msg(state.get("error", "NetworkManager unavailable"), "red")
+        elif state.get("error") and not self.entries:
+            self.set_msg(state["error"], "amber")
+        if not self.entries:
+            self.selected = 0
+            self.scroll = 0
+            return
+        idx = None
+        if key:
+            for i, entry in enumerate(self.entries):
+                if entry_key(entry) == key:
+                    idx = i
+                    break
+        if idx is None:
+            for i, entry in enumerate(self.entries):
+                if entry.get("in_use"):
+                    idx = i
+                    break
+        if idx is None:
+            idx = min(max(0, self.selected), len(self.entries) - 1)
+        self.selected = idx
+
+    def _start_task(self, label, worker, on_done):
+        if self.task is not None:
+            return False
+        task = Task(label, worker, on_done)
+        self.task = task
+        task.start()
+        return True
+
+    def _poll_task(self):
+        task = self.task
+        if task is None or not task.done:
+            return False
+        self.task = None
+        if task.error is not None:
+            self.set_msg(f"{task.label} failed: {task.error}", "red")
+            return True
+        if task.on_done is not None:
+            task.on_done(task.result)
+        return True
+
+    def _operation_done(self, result, success_msg, rescan=False):
+        ok, detail = result
+        if ok:
+            self.set_msg(success_msg, "green")
+            self._start_load(rescan=rescan)
+        else:
+            self.set_msg(detail or "Operation failed", "red")
+
+    def set_msg(self, text, role="foreground-alt"):
+        self.msg = text
+        self.msg_role = role
+
+    # selection
+    def selected_entry(self):
+        if 0 <= self.selected < len(self.entries):
+            return self.entries[self.selected]
+        return None
+
+    def move_selection(self, delta):
+        if not self.entries:
+            return
+        self.selected = max(0, min(len(self.entries) - 1, self.selected + delta))
+        self.msg = ""
+
+    def select_index(self, index):
+        if not self.entries:
+            return
+        self.selected = max(0, min(len(self.entries) - 1, index))
+        self.msg = ""
+
+    # actions
+    def connect_selected(self):
+        entry = self.selected_entry()
+        if entry is None:
+            self.set_msg("No network selected", "dim")
+            return
+        if not self.state.get("radio", False):
+            self.set_msg("Wi-Fi is off. Press w to enable it.", "amber")
+            return
+        if entry.get("in_use"):
+            self.set_msg(f"Already connected to {entry['ssid']}", "foreground-alt")
+            return
+        password = ""
+        if not entry.get("uuid") and entry.get("security"):
+            password = self.prompt_input(
+                f"Password for {entry['ssid']}",
+                hint="Network password · Enter connect · Esc cancel",
+                hidden=True)
+            if password is None:
+                return
+            if not password:
+                self.set_msg("Password is required for this network", "amber")
+                return
+        ssid = entry["ssid"]
+        uuid = entry.get("uuid", "")
+        self.set_msg(f"Connecting to {ssid}...", "sky")
+
+        def done(result):
+            self._operation_done(result, f"Connected to {ssid}", rescan=False)
+
+        self._start_task(f"Connecting to {ssid}",
+                         lambda: wifi.connect_network(ssid, uuid, password), done)
+
+    def disconnect_current(self):
+        dev = self.state.get("device", "")
+        conn = self.state.get("connection", "")
+        if not dev or not conn:
+            self.set_msg("Not connected to Wi-Fi", "dim")
+            return
+        self.set_msg(f"Disconnecting {conn}...", "sky")
+
+        def done(result):
+            self._operation_done(result, f"Disconnected {conn}", rescan=False)
+
+        self._start_task("Disconnect", lambda: wifi.disconnect_device(dev), done)
+
+    def forget_selected(self):
+        entry = self.selected_entry()
+        if entry is None:
+            return
+        if not entry.get("uuid"):
+            self.set_msg("Connect once to save a profile before forgetting it", "dim")
+            return
+        name = entry.get("name") or entry["ssid"]
+        if not self.confirm("Forget connection",
+                            f"Delete saved profile '{name}'?"):
+            return
+        uuid = entry["uuid"]
+        self.set_msg(f"Forgetting {name}...", "sky")
+
+        def done(result):
+            self._operation_done(result, f"Forgot {name}", rescan=False)
+
+        self._start_task("Forget connection",
+                         lambda: wifi.delete_connection(uuid), done)
+
+    def edit_selected(self):
+        entry = self.selected_entry()
+        if entry is None:
+            return
+        if not entry.get("uuid"):
+            self.set_msg("Connect once to save a profile, then press e to edit it",
+                         "dim")
+            return
+        form = self.edit_profile(entry)
+        if form is None:
+            return
+        uuid = entry["uuid"]
+        name = form["name"]
+        self.set_msg(f"Saving {name}...", "sky")
+
+        def done(result):
+            self._operation_done(result, f"Updated {name}", rescan=False)
+
+        self._start_task(
+            "Save connection",
+            lambda: wifi.modify_connection(
+                uuid, name, form["ssid"], form["password"],
+                form["autoconnect"]),
+            done)
+
+    def toggle_radio(self):
+        target = not bool(self.state.get("radio", False))
+        label = "Enable Wi-Fi" if target else "Disable Wi-Fi"
+        self.set_msg(f"{label}...", "sky")
+
+        def done(result):
+            self._operation_done(
+                result, "Wi-Fi enabled" if target else "Wi-Fi disabled",
+                rescan=target)
+
+        self._start_task(label, lambda: wifi.set_radio(target), done)
+
+    def rescan(self):
+        if self.loading:
+            self.set_msg("Scanning is already in progress", "dim")
+            return
+        self.set_msg("Scanning for Wi-Fi networks...", "sky")
+        self._start_load(rescan=True)
+
+    # modal helpers
+    def _overlay_card(self, title, width, height, accent="sky"):
+        h, w = self.scr.getmaxyx()
+        bw = min(max(36, width), w - 6)
+        bh = min(max(4, height), h - 4)
+        bx = max(1, (w - bw) // 2)
+        by = max(1, (h - bh) // 2)
+        return tt.draw_card(self.scr, self.theme, by, bx, bh, bw, title,
+                            accent=accent, bg="surface-hi"), (bx, by, bw, bh)
+
+    def _draw_field(self, ix, iy, iw, value, cursor, masked):
+        shown = ("*" * len(value)) if masked else value
+        limit = max(1, iw - 4)
+        start = 0
+        while (start < cursor and
+               tt.display_width(shown[start:cursor]) > limit - 1):
+            start += 1
+        end = cursor
+        while (end < len(shown) and
+               tt.display_width(shown[start:end + 1]) <= limit):
+            end += 1
+        visible = shown[start:end]
+        prefix_w = tt.display_width(shown[start:cursor])
+        tt.fill_line(self.scr, iy, ix, iw, self.theme.attr("foreground", "background"))
+        tt.put(self.scr, iy, ix + 1, " " + visible,
+               self.theme.attr("foreground", "background"), iw - 2)
+        try:
+            curses.curs_set(1)
+            self.scr.move(iy, min(ix + iw - 2, ix + 2 + prefix_w))
+        except curses.error:
+            pass
+
+    def prompt_input(self, title, hint="", hidden=False):
+        value = ""
+        cursor = 0
+        old_timeout = 100
+        try:
+            curses.curs_set(1)
+        except curses.error:
+            pass
+        try:
+            self.scr.timeout(-1)
+            while True:
+                h, w = self.scr.getmaxyx()
+                bw = min(max(52, tt.display_width(title) + 14), w - 6)
+                inner, (_bx, _by, _bw, _bh) = self._overlay_card(
+                    title, bw, 6, "sky")
+                if inner:
+                    ix, iy, iw, _ih = inner
+                    if hint:
+                        tt.put(self.scr, iy, ix + 1, tt.fit(hint, iw - 2),
+                               self.theme.attr("dim", "surface-hi"))
+                    self._draw_field(ix, iy + 2, iw, value, cursor, hidden)
+                self.scr.refresh()
+                try:
+                    key = self.scr.get_wch()
+                except curses.error:
+                    continue
+                except KeyboardInterrupt:
+                    return None
+                if isinstance(key, str):
+                    if key in ("\n", "\r"):
+                        return value
+                    if key in ("\x1b", "\x03"):
+                        return None
+                    if key in ("\x7f", "\x08"):
+                        if cursor > 0:
+                            value = value[:cursor - 1] + value[cursor:]
+                            cursor -= 1
+                    elif key == "\x15":
+                        value = ""
+                        cursor = 0
+                    elif key == "\x01":
+                        cursor = 0
+                    elif key == "\x05":
+                        cursor = len(value)
+                    elif key and key.isprintable():
+                        value = value[:cursor] + key + value[cursor:]
+                        cursor += 1
+                    continue
+                if key in (10, 13, curses.KEY_ENTER):
+                    return value
+                if key == 27:
+                    return None
+                if key == curses.KEY_LEFT:
+                    cursor = max(0, cursor - 1)
+                elif key == curses.KEY_RIGHT:
+                    cursor = min(len(value), cursor + 1)
+                elif key == curses.KEY_HOME:
+                    cursor = 0
+                elif key == curses.KEY_END:
+                    cursor = len(value)
+                elif key == curses.KEY_DC:
+                    if cursor < len(value):
+                        value = value[:cursor] + value[cursor + 1:]
+                elif key in (curses.KEY_BACKSPACE, 8, 127):
+                    if cursor > 0:
+                        value = value[:cursor - 1] + value[cursor:]
+                        cursor -= 1
+                elif key == curses.KEY_RESIZE:
+                    continue
+        finally:
+            try:
+                curses.curs_set(0)
+                self.scr.timeout(old_timeout)
+            except curses.error:
+                pass
+
+    def confirm(self, title, message):
+        try:
+            self.scr.timeout(-1)
+            while True:
+                h, w = self.scr.getmaxyx()
+                inner, _rect = self._overlay_card(
+                    title, min(max(46, tt.display_width(message) + 12), w - 6),
+                    7, "amber")
+                yes_rect = no_rect = None
+                if inner:
+                    ix, iy, iw, ih = inner
+                    tt.put(self.scr, iy, ix + 1, tt.fit(message, iw - 2),
+                           self.theme.attr("foreground", "surface-hi"))
+                    yes_label = "  Yes  "
+                    no_label = "  No  "
+                    yes_x = ix + 2
+                    no_x = yes_x + len(yes_label) + 3
+                    tt.put(self.scr, iy + 2, yes_x, yes_label,
+                           self.theme.attr("green", "surface-hi", bold=True))
+                    tt.put(self.scr, iy + 2, no_x, no_label,
+                           self.theme.attr("rose", "surface-hi", bold=True))
+                    if ih > 3:
+                        tt.put(self.scr, iy + 3, ix + 1,
+                               tt.fit("y = Yes   ·   n / Esc / Enter = Cancel",
+                                      iw - 2),
+                               self.theme.attr("dim", "surface-hi"))
+                    yes_rect = (yes_x - 1, yes_x + len(yes_label), iy + 2)
+                    no_rect = (no_x - 1, no_x + len(no_label), iy + 2)
+                can_confirm = inner is not None
+                self.scr.refresh()
+                ch = self.scr.getch()
+                if ch in (ord("y"), ord("Y")):
+                    if can_confirm:
+                        return True
+                    continue
+                if ch in (ord("n"), ord("N"), 27, 10, 13, curses.KEY_ENTER):
+                    return False
+                if ch == curses.KEY_MOUSE:
+                    try:
+                        _, mx, my, _, bstate = curses.getmouse()
+                    except curses.error:
+                        continue
+                    if bstate & (getattr(curses, "BUTTON1_CLICKED", 0) |
+                                 getattr(curses, "BUTTON1_PRESSED", 0)):
+                        if yes_rect and yes_rect[2] == my and yes_rect[0] <= mx < yes_rect[1]:
+                            return True
+                        if no_rect and no_rect[2] == my and no_rect[0] <= mx < no_rect[1]:
+                            return False
+                        return False
+                if ch == curses.KEY_RESIZE:
+                    continue
+        finally:
+            try:
+                self.scr.timeout(100)
+            except curses.error:
+                pass
+
+    def edit_profile(self, entry):
+        fields = [
+            {"label": "Profile name", "value": entry.get("name", ""),
+             "masked": False, "toggle": False},
+            {"label": "SSID", "value": entry["ssid"], "masked": False,
+             "toggle": False},
+            {"label": "Password", "value": "", "masked": True,
+             "toggle": False},
+            {"label": "Autoconnect", "value": bool(entry.get("autoconnect", True)),
+             "masked": False, "toggle": True},
+        ]
+        field_idx = 0
+        cursors = [len(f["value"]) if isinstance(f["value"], str) else 0
+                   for f in fields]
+        error_msg = ""
+        try:
+            curses.curs_set(1)
+        except curses.error:
+            pass
+        try:
+            self.scr.timeout(-1)
+            while True:
+                h, w = self.scr.getmaxyx()
+                bw = min(max(62, 36), w - 6)
+                inner, _rect = self._overlay_card("EDIT CONNECTION", bw, 12, "sky")
+                label_x = value_x = iw = 0
+                if inner:
+                    ix, iy, iw, ih = inner
+                    tt.put(self.scr, iy, ix + 1,
+                           tt.fit("Leave password blank to keep the saved secret",
+                                  iw - 2),
+                           self.theme.attr("dim", "surface-hi"))
+                    label_x = ix + 2
+                    value_x = ix + 18
+                    value_w = max(4, iw - 19)
+                    for fi, field in enumerate(fields):
+                        row = iy + 2 + fi * 2
+                        if row >= iy + ih - 1:
+                            break
+                        selected = fi == field_idx
+                        tt.put(self.scr, row, label_x, field["label"],
+                               self.theme.attr("pink" if selected else "foreground-alt",
+                                               "surface-hi", bold=selected))
+                        if field["toggle"]:
+                            mark = "[x]" if field["value"] else "[ ]"
+                            text = f"{mark} {'On' if field['value'] else 'Off'}"
+                            tt.fill_line(self.scr, row, value_x - 1, value_w + 1,
+                                         self.theme.attr("foreground", "surface-hi"))
+                            tt.put(self.scr, row, value_x, text,
+                                   self.theme.attr("green" if field["value"] else "dim",
+                                                   "surface-hi", bold=selected))
+                        elif selected:
+                            self._draw_field(value_x - 1, row, value_w + 1,
+                                             field["value"], cursors[fi],
+                                             field["masked"])
+                        else:
+                            shown = ("*" * len(field["value"])) if field["masked"] else field["value"]
+                            tt.fill_line(self.scr, row, value_x - 1, value_w + 1,
+                                         self.theme.attr("foreground-alt", "surface-hi"))
+                            tt.put(self.scr, row, value_x, tt.fit(shown, value_w),
+                                   self.theme.attr("foreground-alt", "surface-hi"))
+                    footer = error_msg or "Tab/Up/Down field · Space toggle · Enter save · Esc cancel"
+                    tt.put(self.scr, iy + ih - 1, ix + 1,
+                           tt.fit(footer, iw - 2),
+                           self.theme.attr("red" if error_msg else "dim",
+                                           "surface-hi", bold=bool(error_msg)))
+                self.scr.refresh()
+                try:
+                    key = self.scr.get_wch()
+                except curses.error:
+                    continue
+                except KeyboardInterrupt:
+                    return None
+                field = fields[field_idx]
+                if isinstance(key, str):
+                    if key in ("\n", "\r"):
+                        name = fields[0]["value"].strip()
+                        ssid = fields[1]["value"].strip()
+                        if not name or not ssid:
+                            error_msg = "Profile name and SSID cannot be empty"
+                            continue
+                        return {
+                            "name": name,
+                            "ssid": ssid,
+                            "password": fields[2]["value"],
+                            "autoconnect": bool(fields[3]["value"]),
+                        }
+                    if key in ("\x1b", "\x03"):
+                        return None
+                    if key == "\t":
+                        field_idx = (field_idx + 1) % len(fields)
+                        error_msg = ""
+                        continue
+                    if field["toggle"]:
+                        if key == " ":
+                            field["value"] = not field["value"]
+                            error_msg = ""
+                        continue
+                    if key in ("\x7f", "\x08"):
+                        cur = cursors[field_idx]
+                        if cur > 0:
+                            field["value"] = field["value"][:cur - 1] + field["value"][cur:]
+                            cursors[field_idx] = cur - 1
+                    elif key == "\x15":
+                        field["value"] = ""
+                        cursors[field_idx] = 0
+                    elif key == "\x01":
+                        cursors[field_idx] = 0
+                    elif key == "\x05":
+                        cursors[field_idx] = len(field["value"])
+                    elif key and key.isprintable():
+                        cur = cursors[field_idx]
+                        field["value"] = field["value"][:cur] + key + field["value"][cur:]
+                        cursors[field_idx] = cur + 1
+                    error_msg = ""
+                    continue
+                if key in (10, 13, curses.KEY_ENTER):
+                    name = fields[0]["value"].strip()
+                    ssid = fields[1]["value"].strip()
+                    if not name or not ssid:
+                        error_msg = "Profile name and SSID cannot be empty"
+                        continue
+                    return {
+                        "name": name,
+                        "ssid": ssid,
+                        "password": fields[2]["value"],
+                        "autoconnect": bool(fields[3]["value"]),
+                    }
+                if key == 27:
+                    return None
+                if key == curses.KEY_BTAB:
+                    field_idx = (field_idx - 1) % len(fields)
+                    error_msg = ""
+                    continue
+                if key in (curses.KEY_UP,):
+                    field_idx = (field_idx - 1) % len(fields)
+                    error_msg = ""
+                    continue
+                if key in (curses.KEY_DOWN,):
+                    field_idx = (field_idx + 1) % len(fields)
+                    error_msg = ""
+                    continue
+                if field["toggle"]:
+                    if key in (curses.KEY_LEFT, curses.KEY_RIGHT):
+                        field["value"] = not field["value"]
+                        error_msg = ""
+                    continue
+                cur = cursors[field_idx]
+                if key == curses.KEY_LEFT:
+                    cursors[field_idx] = max(0, cur - 1)
+                elif key == curses.KEY_RIGHT:
+                    cursors[field_idx] = min(len(field["value"]), cur + 1)
+                elif key == curses.KEY_HOME:
+                    cursors[field_idx] = 0
+                elif key == curses.KEY_END:
+                    cursors[field_idx] = len(field["value"])
+                elif key == curses.KEY_DC:
+                    if cur < len(field["value"]):
+                        field["value"] = field["value"][:cur] + field["value"][cur + 1:]
+                elif key in (curses.KEY_BACKSPACE, 8, 127):
+                    if cur > 0:
+                        field["value"] = field["value"][:cur - 1] + field["value"][cur:]
+                        cursors[field_idx] = cur - 1
+                error_msg = ""
+        finally:
+            try:
+                curses.curs_set(0)
+                self.scr.timeout(100)
+            except curses.error:
+                pass
+
+    def show_help(self):
+        sections = [
+            ("NAVIGATION", [
+                ("↑↓ / j k", "move selection"),
+                ("PgUp / PgDn", "move by a page"),
+                ("Home / End", "first or last entry"),
+                ("Enter", "connect to selected network"),
+                ("q / Esc", "close the Wi-Fi view"),
+            ]),
+            ("CONNECTIONS", [
+                ("e", "edit saved profile (name, SSID, password, autoconnect)"),
+                ("d / Delete", "forget selected saved profile"),
+                ("x", "disconnect current Wi-Fi connection"),
+                ("r / F5", "rescan nearby networks"),
+                ("w", "turn Wi-Fi radio on or off"),
+            ]),
+            ("NOTES", [
+                ("saved", "network has a NetworkManager profile"),
+                ("connected", "currently active Wi-Fi connection"),
+                ("not in range", "saved profile not visible in the scan"),
+                ("passwords", "left blank while editing keeps the saved secret"),
+            ]),
+        ]
+        top = 0
+        old_timeout = 100
+        try:
+            self.scr.timeout(-1)
+            while True:
+                h, w = self.scr.getmaxyx()
+                bw = min(88, w - 6)
+                lines = []
+                for head, items in sections:
+                    lines.append(("head", head))
+                    for key, desc in items:
+                        lines.append(("item", f" {key:<18} {desc}"))
+                    lines.append(("blank", ""))
+                bh = min(len(lines) + 3, max(3, h - 4))
+                inner, _rect = self._overlay_card("WI-FI · HELP", bw, bh, "sky")
+                visible = max_top = 0
+                if inner:
+                    ix, iy, iw, ih = inner
+                    visible = max(1, ih - 1)
+                    max_top = max(0, len(lines) - visible)
+                    top = min(max(0, top), max_top)
+                    for li, (kind, text) in enumerate(lines[top:top + visible]):
+                        if kind == "head":
+                            tt.put(self.scr, iy + li, ix + 1, text,
+                                   self.theme.attr("pink", "surface-hi", bold=True))
+                        elif kind == "item":
+                            tt.put(self.scr, iy + li, ix + 1, tt.fit(text, iw - 2),
+                                   self.theme.attr("foreground-alt", "surface-hi"))
+                    footer = "↑↓ / PgUp / PgDn scroll · any other key closes"
+                    if max_top > 0:
+                        last = min(len(lines), top + visible)
+                        footer = f"{top + 1}-{last}/{len(lines)}  " + footer
+                    tt.put(self.scr, iy + ih - 1, ix + 1,
+                           tt.fit(footer, iw - 2),
+                           self.theme.attr("dim", "surface-hi"))
+                self.scr.refresh()
+                ch = self.scr.getch()
+                if ch == -1:
+                    continue
+                if ch == curses.KEY_RESIZE:
+                    continue
+                if ch in (curses.KEY_DOWN, ord("j")):
+                    top = min(max_top, top + 1)
+                elif ch in (curses.KEY_UP, ord("k")):
+                    top = max(0, top - 1)
+                elif ch == curses.KEY_NPAGE:
+                    top = min(max_top, top + max(1, visible - 1))
+                elif ch == curses.KEY_PPAGE:
+                    top = max(0, top - max(1, visible - 1))
+                elif ch == curses.KEY_HOME:
+                    top = 0
+                elif ch == curses.KEY_END:
+                    top = max_top
+                else:
+                    return
+        finally:
+            try:
+                self.scr.timeout(old_timeout)
+            except curses.error:
+                pass
+
+    def draw_task(self, scr):
+        task = self.task
+        if task is None:
+            return
+        h, w = scr.getmaxyx()
+        t = self.theme
+        bw = min(max(54, tt.display_width(task.label) + 14), w - 6)
+        inner, _rect = self._overlay_card(task.label.upper(), bw, 7, "sky")
+        if not inner:
+            return
+        ix, iy, iw, _ih = inner
+        spin = SPINNER[int(time.monotonic() * 8) % len(SPINNER)]
+        tt.put(scr, iy, ix + 1, f"{spin}  Working...",
+               t.attr("foreground", "surface-hi"))
+        tt.put(scr, iy + 2, ix + 1, "Please wait, this can take a few seconds",
+               t.attr("dim", "surface-hi"))
+
+    def draw(self, scr):
+        h, w = scr.getmaxyx()
+        t = self.theme
+        scr.erase()
+        if h < 18 or w < 64:
+            tt.put(scr, max(0, h // 2 - 1), 2, "WI-FI", t.attr("pink", bold=True))
+            tt.put(scr, max(0, h // 2), 2,
+                   f"Resize panel: need at least 64x18 (now {w}x{h})",
+                   t.attr("dim"))
+            scr.refresh()
+            return
+        state = self.state
+        # header
+        tt.put(scr, 0, 1, WIFI_ICON, t.attr("sky", bold=True))
+        tt.put(scr, 0, 3, "Wi-Fi", t.attr("pink", bold=True))
+        if not state.get("ok", True):
+            status = "unavailable"
+            status_role = "red"
+        elif not state.get("radio", False):
+            status = "Wi-Fi off"
+            status_role = "amber"
+        elif state.get("connection"):
+            status = f"Connected · {state['connection']}"
+            status_role = "green"
+        elif self.loading:
+            status = "Scanning..."
+            status_role = "dim"
+        else:
+            status = "Not connected"
+            status_role = "dim"
+        status = tt.fit(status, max(8, w - 16))
+        tt.put(scr, 0, max(1, w - tt.display_width(status) - 1), status,
+               t.attr(status_role, bold=True))
+        tt.put(scr, 1, 1, "─" * (w - 2), t.attr("separator"))
+        if state.get("ok", True):
+            parts = []
+            if state.get("device"):
+                parts.append(state["device"])
+            if state.get("ip"):
+                parts.append(state["ip"])
+            parts.append("radio on" if state.get("radio") else "radio off")
+            parts.append(f"{len(self.entries)} networks")
+            saved_count = sum(1 for e in self.entries if e.get("saved"))
+            parts.append(f"{saved_count} saved")
+            info = "  ·  ".join(parts)
+            info_role = "foreground-alt"
+        else:
+            info = state.get("error", "NetworkManager unavailable")
+            info_role = "red"
+        tt.put(scr, 2, 1, tt.fit(info, w - 2), t.attr(info_role))
+
+        footer_sep = h - 3
+        card_y = 3
+        card_h = footer_sep - card_y
+        title_right = "scanning..." if self.loading else f"{len(self.entries)} entries"
+        inner = tt.draw_card(scr, t, card_y, 1, card_h, w - 2,
+                             "NETWORKS & SAVED PROFILES", accent="sky",
+                             focused=True, title_right=title_right)
+        if inner:
+            ix, iy, iw, ih = inner
+            if not self.entries:
+                if self.loading:
+                    msg = f"{SPINNER[int(time.monotonic() * 8) % len(SPINNER)]}  Scanning Wi-Fi networks..."
+                elif not state.get("radio", False):
+                    msg = "Wi-Fi is off. Press w to turn it on."
+                elif not state.get("ok", True):
+                    msg = "NetworkManager is not available"
+                else:
+                    msg = "No Wi-Fi networks found. Press r to rescan."
+                tt.put(scr, iy + 1, ix + 2, tt.fit(msg, iw - 4),
+                       t.attr("dim", "surface"))
+            else:
+                if self.selected < self.scroll:
+                    self.scroll = self.selected
+                elif self.selected >= self.scroll + ih:
+                    self.scroll = self.selected - ih + 1
+                if self.scroll + ih > len(self.entries):
+                    self.scroll = max(0, len(self.entries) - ih)
+                if self.scroll < 0:
+                    self.scroll = 0
+                status_w = 14
+                status_x = ix + iw - status_w
+                signal_w = 4
+                signal_x = status_x - 2 - signal_w
+                lock_x = signal_x - 2
+                name_x = ix + 3
+                name_w = max(8, lock_x - name_x - 1)
+                for row_i in range(min(ih, len(self.entries) - self.scroll)):
+                    ei = self.scroll + row_i
+                    entry = self.entries[ei]
+                    ry = iy + row_i
+                    sel = ei == self.selected
+                    bg = "surface-hi" if sel else "surface"
+                    if sel:
+                        tt.fill_line(scr, ry, ix, iw, t.attr("foreground", bg))
+                    tt.put(scr, ry, ix, "▌" if sel else " ",
+                           t.attr("pink" if sel else "dim", bg))
+                    icon_role = ("green" if entry.get("in_use") else
+                                 ("blue" if entry.get("saved") else "dim"))
+                    tt.put(scr, ry, ix + 1, WIFI_ICON,
+                           t.attr(icon_role, bg, bold=sel))
+                    display = entry["ssid"]
+                    if entry.get("name") and entry["name"] != entry["ssid"]:
+                        display += f"  ({entry['name']})"
+                    if entry.get("in_use"):
+                        name_role = "foreground"
+                    elif entry.get("saved_only"):
+                        name_role = "foreground-alt"
+                    else:
+                        name_role = "foreground"
+                    tt.put(scr, ry, name_x, tt.fit(display, name_w),
+                           t.attr(name_role, bg, bold=sel))
+                    if entry.get("security"):
+                        tt.put(scr, ry, lock_x, LOCK_ICON,
+                               t.attr("amber", bg))
+                    signal = entry.get("signal")
+                    if signal is not None:
+                        sig_txt = f"{signal:3d}%"
+                        tt.put(scr, ry, signal_x, sig_txt,
+                               t.attr(pct_role(signal), bg, bold=sel))
+                    else:
+                        tt.put(scr, ry, signal_x, "  --",
+                               t.attr("dim", bg))
+                    if entry.get("in_use"):
+                        st_txt, st_role = "Connected", "green"
+                    elif entry.get("saved_only"):
+                        st_txt, st_role = "Not in range", "dim"
+                    elif entry.get("saved"):
+                        st_txt, st_role = "Saved", "sky"
+                    else:
+                        st_txt, st_role = "", "dim"
+                    if st_txt:
+                        tt.put(scr, ry, status_x, tt.fit(st_txt, status_w),
+                               t.attr(st_role, bg, bold=sel and entry.get("in_use")))
+
+        tt.put(scr, footer_sep, 1, "─" * (w - 2), t.attr("separator"))
+        hints = ("↑↓ move · ↵ connect · e edit · d forget · x disc · "
+                 "r scan · w radio · ? help · q quit")
+        tt.put(scr, footer_sep + 1, 1, tt.fit(hints, w - 2), t.attr("dim"))
+        if self.msg:
+            left = self.msg
+            left_attr = t.attr(self.msg_role, bold=True)
+        else:
+            entry = self.selected_entry()
+            if entry is not None:
+                parts = [entry["ssid"]]
+                if entry.get("saved"):
+                    parts.append(f"profile {entry['name']}" +
+                                 (" · autoconnect" if entry.get("autoconnect") else " · manual"))
+                parts.append("secured" if entry.get("security") else "open")
+                if entry.get("saved_only"):
+                    parts.append("not in range")
+                left = "  ·  ".join(parts)
+                left_attr = t.attr("dim")
+            else:
+                left = "Select a network and press Enter to connect"
+                left_attr = t.attr("dim")
+        tt.put(scr, footer_sep + 2, 1, tt.fit(left, w - 2), left_attr)
+        self.draw_task(scr)
+        scr.refresh()
+
+    def run(self, scr):
+        self.scr = scr
+        self.theme.init()
+        scr.bkgd(" ", self.theme.attr("foreground", "background"))
+        try:
+            curses.curs_set(0)
+        except curses.error:
+            pass
+        scr.keypad(True)
+        scr.timeout(100)
+        try:
+            while self.running:
+                self._poll_load()
+                self._poll_task()
+                self.draw(scr)
+                scr.timeout(80 if (self.task is not None or self.loading) else -1)
+                try:
+                    ch = scr.getch()
+                except KeyboardInterrupt:
+                    break
+                if ch == -1:
+                    continue
+                h, w = scr.getmaxyx()
+                if self.task is not None:
+                    if ch in (3,):
+                        break
+                    continue
+                if h < 18 or w < 64:
+                    if ch in (ord("q"), 27, 3):
+                        break
+                    continue
+                if ch == curses.KEY_RESIZE:
+                    continue
+                if ch in (ord("q"), 27, 3):
+                    break
+                if ch in (curses.KEY_UP, ord("k")):
+                    self.move_selection(-1)
+                elif ch in (curses.KEY_DOWN, ord("j")):
+                    self.move_selection(1)
+                elif ch == curses.KEY_PPAGE:
+                    self.move_selection(-8)
+                elif ch == curses.KEY_NPAGE:
+                    self.move_selection(8)
+                elif ch == curses.KEY_HOME:
+                    self.select_index(0)
+                elif ch == curses.KEY_END:
+                    self.select_index(len(self.entries) - 1)
+                elif ch in (10, 13, curses.KEY_ENTER, curses.KEY_RIGHT):
+                    self.connect_selected()
+                elif ch == ord("e"):
+                    self.edit_selected()
+                elif ch in (ord("d"), curses.KEY_DC):
+                    self.forget_selected()
+                elif ch == ord("x"):
+                    self.disconnect_current()
+                elif ch in (ord("r"), curses.KEY_F5):
+                    self.rescan()
+                elif ch == ord("w"):
+                    self.toggle_radio()
+                elif ch == ord("?"):
+                    self.show_help()
+        finally:
+            task = self.task
+            if task is not None and task.thread is not None and task.thread.is_alive():
+                task.thread.join(timeout=1.0)
+            try:
+                curses.curs_set(0)
+            except curses.error:
+                pass
+
+
+def main(scr):
+    WifiApp().run(scr)
+
+
+if __name__ == "__main__":
+    locale.setlocale(locale.LC_ALL, "")
+    signal.signal(signal.SIGTERM, lambda *_a: sys.exit(0))
+    try:
+        curses.wrapper(main)
+    except KeyboardInterrupt:
+        pass

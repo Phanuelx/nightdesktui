@@ -20,6 +20,7 @@ APPS_UI = os.path.join(HOME, ".local/bin/polybar-apps-curses")
 CAL_UI = os.path.join(HOME, ".local/bin/polybar-calendar-curses")
 DASH_UI = os.path.join(HOME, ".local/bin/polybar-dashboard-curses")
 FILES_UI = os.path.join(HOME, ".local/bin/polybar-files-curses")
+WIFI_UI = os.path.join(HOME, ".local/bin/polybar-wifi-curses")
 COLORS_JSON = os.path.join(HOME, ".config", "polybar", "colors.json")
 
 FALLBACK = {
@@ -63,12 +64,12 @@ KINDS = {
         "anchor": "left",
     },
     "wifi": {
-        "argv": ["nmtui"],
+        "argv": [sys.executable, WIFI_UI],
         "title": "Wi-Fi",
-        "width": 820,
-        "height": 560,
-        "cols": 84,
-        "rows": 26,
+        "width": 900,
+        "height": 690,
+        "cols": 88,
+        "rows": 30,
         "anchor": "center",
     },
     "calendar": {
@@ -165,19 +166,6 @@ vte-terminal scrollbar {{
 """.encode()
 
 # ANSI palette comes from colors.json (loaded above).
-
-# Newt/nmtui defaults to a bright blue screen; pull it into the Dusk palette.
-NEWT_COLORS = (
-    "root=white,black:window=white,black:border=blue,black:"
-    "shadow=black,black:title=blue,black:button=white,black:"
-    "actbutton=black,blue:compactbutton=white,black:"
-    "actcompactbutton=black,blue:checkbox=white,black:"
-    "actcheckbox=black,blue:entry=white,black:label=white,black:"
-    "listbox=white,black:actlistbox=black,magenta:"
-    "emptylistbox=white,black:textbox=white,black:"
-    "acttextbox=black,blue:helpline=white,black:roottext=white,black"
-)
-
 
 def rgba(value):
     color = Gdk.RGBA()
@@ -483,8 +471,6 @@ class TuiHost:
         env = dict(os.environ)
         env["TERM"] = "xterm-256color"
         env["COLORTERM"] = "truecolor"
-        if self.current_kind == "wifi":
-            env["NEWT_COLORS"] = NEWT_COLORS
         envv = [f"{key}={value}" for key, value in env.items()]
         argv = list(cfg["argv"])
         if self.current_kind == "files" and self.pending_extra:

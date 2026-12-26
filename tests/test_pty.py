@@ -49,7 +49,7 @@ class PtySmokeTests(unittest.TestCase):
     def tearDownClass(cls):
         shutil.rmtree(cls.home, ignore_errors=True)
 
-    def spawn(self, script, rows, cols, args=()):
+    def spawn(self, script, rows, cols, args=(), extra_env=None):
         master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ,
                     struct.pack("HHHH", rows, cols, 0, 0))
@@ -58,6 +58,8 @@ class PtySmokeTests(unittest.TestCase):
                    TERM="xterm-256color", ESCDELAY="25",
                    LANG="C.UTF-8", LC_ALL="C.UTF-8",
                    DISPLAY="", WAYLAND_DISPLAY="")
+        if extra_env:
+            env.update(extra_env)
         argv = [os.path.join(ROOT, "bin", script)] + list(args)
         proc = subprocess.Popen(argv, stdin=slave, stdout=slave, stderr=slave,
                                 env=env, preexec_fn=os.setsid)
@@ -86,6 +88,49 @@ class PtySmokeTests(unittest.TestCase):
                         proc.terminate()
                         proc.wait(timeout=2)
                     os.close(master)
+
+    def test_wifi_view_with_fake_nmcli(self):
+        bin_dir = os.path.join(self.home, "wifi-bin")
+        os.makedirs(bin_dir, exist_ok=True)
+        fake = os.path.join(bin_dir, "nmcli")
+        with open(fake, "w", encoding="utf-8") as fh:
+            fh.write("""#!/bin/sh
+case "$*" in
+  "radio wifi") echo enabled;;
+  "device wifi rescan") :;;
+  "-t -f DEVICE,TYPE,STATE,CONNECTION device status") echo "wlan0:wifi:connected:Home";;
+  "-t -f IP4.ADDRESS device show wlan0") echo "IP4.ADDRESS[1]:192.168.1.20/24";;
+  "-t -f IN-USE,SSID,SIGNAL,SECURITY device wifi list --rescan no") printf '*:Home:72:WPA2\n :Cafe:44:WPA2\n';;
+  "-t -f NAME,UUID,TYPE,DEVICE connection show") printf 'Home:u-home:802-11-wireless:wlan0\nOld:u-old:802-11-wireless:\n';;
+  *"connection show uuid u-home") printf '802-11-wireless.ssid:Home\n802-11-wireless-security.key-mgmt:wpa-psk\nconnection.autoconnect:yes\n';;
+  *"connection show uuid u-old") printf '802-11-wireless.ssid:Old\n802-11-wireless-security.key-mgmt:wpa-psk\nconnection.autoconnect:no\n';;
+  *) echo ok;;
+esac
+""")
+        os.chmod(fake, 0o755)
+        proc, master = self.spawn(
+            "polybar-wifi-curses", 30, 88,
+            extra_env={"PATH": bin_dir + os.pathsep + os.environ.get("PATH", "")})
+        try:
+            out = _drain(master, 0.9)
+            text = _plain(out)
+            self.assertIsNone(proc.poll(), text[-400:])
+            self.assertIn("Home", text)
+            self.assertIn("Cafe", text)
+            self.assertIn("Old", text)
+            self.assertIn("Not in range", text)
+            os.write(master, b"?")
+            out = _drain(master, 0.4)
+            self.assertIn("HELP", _plain(out))
+            os.write(master, b"q")
+            _drain(master, 0.2)
+            os.write(master, b"q")
+            self.assertEqual(proc.wait(timeout=3), 0)
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=2)
+            os.close(master)
 
     def test_files_help_stays_open(self):
         proc, master = self.spawn("polybar-files-curses", 38, 132,

@@ -716,8 +716,8 @@ class Dashboard:
         if code == "files":
             self.open_files(HOME)
         elif code in ("apps", "wifi", "calendar"):
-            if code == "wifi" and not shutil.which("nmtui"):
-                self.message = "nmtui is not installed"
+            if code == "wifi" and not shutil.which("nmcli"):
+                self.message = "NetworkManager (nmcli) is not installed"
                 return
             self.toggle_kind(code)
         elif code == "terminal":
@@ -912,8 +912,8 @@ class Dashboard:
                 elif ch in (ord("a"), ord("A")):
                     self.toggle_kind("apps")
                 elif ch in (ord("w"), ord("W")):
-                    if not shutil.which("nmtui"):
-                        self.message = "nmtui is not installed"
+                    if not shutil.which("nmcli"):
+                        self.message = "NetworkManager (nmcli) is not installed"
                         continue
                     self.toggle_kind("wifi")
                 elif ch in (ord("c"), ord("C")):

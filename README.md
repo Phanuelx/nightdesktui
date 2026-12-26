@@ -69,7 +69,14 @@ Screenshots use a demo home directory with sample files.
 
 ### Wi-Fi
 
-- Runs `nmtui` inside the panel when NetworkManager's TUI is installed.
+- Simple NetworkManager manager with nearby networks and saved profiles in one
+  list, including saved connections that are currently out of range.
+- Shows signal strength, security lock, connected state, saved state, device
+  and IPv4 address.
+- Connect to open or secured networks, disconnect, rescan, turn the radio on or
+  off, edit saved profile name, SSID, password and autoconnect, or forget a
+  saved profile.
+- NetworkManager operations run in the background with a progress dialog.
 
 ## Requirements
 
@@ -84,7 +91,7 @@ Screenshots use a demo home directory with sample files.
   - `xwininfo` to detect the Polybar window inset (falls back to 34 px)
   - Pillow (`PIL`) for `polybar-wallpaper-theme`
   - `nvidia-smi` for GPU stats
-  - `nmcli` for the Wi-Fi name in the dashboard
+  - `nmcli` for the Wi-Fi view and dashboard Wi-Fi name
   - `timedatectl` for the calendar timezone display
   - `gio` for moving files to Trash
   - `xclip`, `xsel` or `wl-clipboard` for copying paths to the clipboard
@@ -136,7 +143,9 @@ modules-left = menu sep panel sep files sep workspaces sep taskbar
 
 The modules use `${colors.pink}` and `${colors.green}`, so your Polybar
 config needs the `colors.ini` file included (the example palette is installed
-if you do not have one).
+if you do not have one). The example launcher formats are Nerd Font icons, and
+the status modules work well with icon prefixes such as CPU, memory, GPU,
+volume, Wi-Fi and power glyphs.
 
 ## Commands and desktop shortcuts
 
@@ -301,8 +310,22 @@ Help overlay:
 
 ### Wi-Fi
 
-The Wi-Fi view runs `nmtui`. Use its default keys (`Tab` and arrows to move,
-`Enter` to activate, `Esc` or `Exit` to leave).
+| Key | Action |
+| --- | --- |
+| `Up` / `Down` or `j` / `k` | move selection |
+| `PgUp` / `PgDn` | move by a page |
+| `Home` / `End` | first or last entry |
+| `Enter` | connect to the selected network |
+| `e` | edit saved profile (name, SSID, password, autoconnect) |
+| `d` or `Delete` | forget selected saved profile |
+| `x` | disconnect current Wi-Fi connection |
+| `r` or `F5` | rescan nearby networks |
+| `w` | turn the Wi-Fi radio on or off |
+| `?` | open help |
+| `q` or `Esc` | close the view |
+
+Secured networks without a saved profile ask for a password. Editing a saved
+profile with the password field left blank keeps the existing secret.
 
 ## Environment variables
 
@@ -352,7 +375,7 @@ python3 -m unittest discover -s tests -v
 
 ```text
 bin/              polybar-tui host, dashboard, files, apps, calendar, palette helper
-lib/              tui_theme.py, tui_ops.py, tui_state.py, tui_terminal.py, polybar_apps.py
+lib/              tui_theme.py, tui_wifi.py, tui_ops.py, tui_state.py, tui_terminal.py, polybar_apps.py
 helpers/          x11-above.c
 examples/         Polybar modules, default palette files, autostart desktop entry
 docs/screenshots/ README screenshots
