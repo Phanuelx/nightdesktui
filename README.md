@@ -70,6 +70,16 @@ Screenshots use a demo home directory with sample files.
 - Large clock, month view and timezone settings summary.
 - Remembers the last viewed month and refreshes today's highlight at midnight.
 
+### Volume
+
+- Simple PipeWire/WirePlumber output control: shows all audio outputs, default
+  output, volume levels, mute state and a visual level bar.
+- Adjust the selected output by 5% with `Left`/`Right` or `-`/`+`, mute with
+  `m`, make selected output the default with `Enter`, and refresh with `r`.
+- The Polybar volume icon opens this panel instead of toggling mute directly;
+  right-click still opens `pavucontrol` when installed.
+- Muted outputs stay visible in Polybar with a mute icon and percentage.
+
 ### Wi-Fi
 
 - Simple NetworkManager manager with nearby networks and saved profiles in one
@@ -95,6 +105,8 @@ Screenshots use a demo home directory with sample files.
   - Pillow (`PIL`) for `polybar-wallpaper-theme`
   - `nvidia-smi` for GPU stats
   - `nmcli` for the Wi-Fi view and dashboard Wi-Fi name
+  - `wpctl` (WirePlumber/PipeWire) for the Volume view and Polybar volume
+    module; `pavucontrol` for advanced routing from the bar right-click
   - `timedatectl` for the calendar timezone display
   - `gio` for moving files to Trash
   - `xclip`, `xsel` or `wl-clipboard` for copying paths to the clipboard
@@ -161,6 +173,7 @@ volume, Wi-Fi and power glyphs.
 ~/.local/bin/polybar-tui files /path/to/folder
 ~/.local/bin/polybar-tui apps
 ~/.local/bin/polybar-tui wifi
+~/.local/bin/polybar-tui volume
 ~/.local/bin/polybar-tui calendar
 ```
 
@@ -204,6 +217,7 @@ configuration.
 | `A` | open Applications |
 | `W` | open Wi-Fi |
 | `C` | open Calendar |
+| `V` | open Volume |
 | `T` | open a terminal |
 | `D` | launch ncdu on the home folder |
 | `R` or `F5` | refresh stats and places |
@@ -312,6 +326,21 @@ Help overlay:
 | any key in settings | return to the calendar |
 | `q` or `Esc` | close the view |
 
+### Volume
+
+| Key | Action |
+| --- | --- |
+| `Up` / `Down` or `j` / `k` | move selection between audio outputs |
+| `PgUp` / `PgDn` | move by six outputs |
+| `Home` / `End` | first or last output |
+| `Left` or `-` | lower selected output volume by 5% |
+| `Right` or `+` | raise selected output volume by 5% |
+| `m` | mute or unmute selected output |
+| `Enter` | make selected output the system default |
+| `r` or `F5` | refresh outputs and volume levels |
+| `?` | open help |
+| `q` or `Esc` | close the view |
+
 ### Wi-Fi
 
 | Key | Action |
@@ -379,7 +408,7 @@ python3 -m unittest discover -s tests -v
 
 ```text
 bin/              polybar-tui host, dashboard, files, apps, calendar, palette helper
-lib/              tui_theme.py, tui_wifi.py, tui_ops.py, tui_state.py, tui_terminal.py, polybar_apps.py
+lib/              tui_theme.py, tui_audio.py, tui_wifi.py, tui_ops.py, tui_state.py, tui_terminal.py, polybar_apps.py
 helpers/          x11-above.c
 examples/         Polybar modules, default palette files, autostart desktop entry
 docs/screenshots/ README screenshots

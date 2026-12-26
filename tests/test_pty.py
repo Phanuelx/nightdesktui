@@ -132,6 +132,67 @@ esac
                 proc.wait(timeout=2)
             os.close(master)
 
+    def test_volume_view_with_fake_wpctl(self):
+        bin_dir = os.path.join(self.home, "volume-bin")
+        os.makedirs(bin_dir, exist_ok=True)
+        log = os.path.join(self.home, "wpctl.log")
+        fake = os.path.join(bin_dir, "wpctl")
+        with open(fake, "w", encoding="utf-8") as fh:
+            fh.write("""#!/bin/sh
+case "$*" in
+  "status")
+    printf 'PipeWire \'pipewire-0\'\nAudio\n ├─ Sinks:\n │      54. Test Sink [vol: 0.80]\n │      71. Second Sink [vol: 0.50]\n ├─ Filters:\n │  *   35. combined_speakers [Audio/Sink]\n └─ Streams:\n';;
+  "inspect @DEFAULT_AUDIO_SINK@") echo "id 35, type PipeWire:Interface:Node";;
+  "inspect 35") echo '  * node.description = "All Speakers (Both Monitors)"';;
+  "get-volume 35") echo "Volume: 0.45";;
+  "get-volume 54") echo "Volume: 0.80";;
+  "get-volume 71") echo "Volume: 0.50 [MUTED]";;
+  *) echo "$*" >> "$FAKE_WPCTL_LOG"; echo ok;;
+esac
+""")
+        os.chmod(fake, 0o755)
+        proc, master = self.spawn(
+            "polybar-volume-curses", 27, 84,
+            extra_env={"PATH": bin_dir + os.pathsep + os.environ.get("PATH", ""),
+                       "FAKE_WPCTL_LOG": log})
+        try:
+            out = _drain(master, 0.9)
+            text = _plain(out)
+            self.assertIsNone(proc.poll(), text[-400:])
+            self.assertIn("All Speakers (Both Monitors)", text)
+            self.assertIn("Test Sink", text)
+            self.assertIn("Second Sink", text)
+            self.assertIn("default", text)
+            os.write(master, b"+")
+            out = _drain(master, 0.5)
+            with open(log, encoding="utf-8") as fh:
+                writes = fh.read()
+            self.assertIn("set-volume 35 5%+", writes)
+            os.write(master, b"m")
+            _drain(master, 0.5)
+            with open(log, encoding="utf-8") as fh:
+                writes = fh.read()
+            self.assertIn("set-mute 35 toggle", writes)
+            os.write(master, b"j")
+            _drain(master, 0.2)
+            os.write(master, b"\r")
+            _drain(master, 0.5)
+            with open(log, encoding="utf-8") as fh:
+                writes = fh.read()
+            self.assertIn("set-default 71", writes)
+            os.write(master, b"?")
+            out = _drain(master, 0.4)
+            self.assertIn("HELP", _plain(out))
+            os.write(master, b"q")
+            _drain(master, 0.2)
+            os.write(master, b"q")
+            self.assertEqual(proc.wait(timeout=3), 0)
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=2)
+            os.close(master)
+
     def test_files_help_stays_open(self):
         proc, master = self.spawn("polybar-files-curses", 38, 132,
                                   args=(self.empty,))

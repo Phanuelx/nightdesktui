@@ -55,6 +55,8 @@ ACTIONS = [
      "code": "terminal", "icon": "\uf120", "accent": "green"},
     {"key": "D", "label": "Disk analyzer", "desc": "ncdu on home folder",
      "code": "ncdu", "icon": "\uf0a0", "accent": "orange"},
+    {"key": "V", "label": "Volume", "desc": "sound output control",
+     "code": "volume", "icon": "\uf028", "accent": "amber"},
     {"key": "Q", "label": "Close panel", "desc": "return to desktop",
      "code": "close", "icon": "\uf00d", "accent": "dim"},
 ]
@@ -677,7 +679,7 @@ class Dashboard:
 
         # footer
         hints = ("Tab section · ↑↓ select · Enter open · F files · A apps · "
-                 "W wifi · C calendar · T term · Q close")
+                 "W wifi · C calendar · V volume · T term · Q close")
         tt.put(scr, h - 2, 1, tt.fit(hints, w - 2), t.attr("dim"))
         if self.message:
             msg = self.message
@@ -715,9 +717,12 @@ class Dashboard:
         code = self.actions[index]["code"]
         if code == "files":
             self.open_files(HOME)
-        elif code in ("apps", "wifi", "calendar"):
+        elif code in ("apps", "wifi", "calendar", "volume"):
             if code == "wifi" and not shutil.which("nmcli"):
                 self.message = "NetworkManager (nmcli) is not installed"
+                return
+            if code == "volume" and not shutil.which("wpctl"):
+                self.message = "WirePlumber (wpctl) is not installed"
                 return
             self.toggle_kind(code)
         elif code == "terminal":
@@ -918,6 +923,11 @@ class Dashboard:
                     self.toggle_kind("wifi")
                 elif ch in (ord("c"), ord("C")):
                     self.toggle_kind("calendar")
+                elif ch in (ord("v"), ord("V")):
+                    if not shutil.which("wpctl"):
+                        self.message = "WirePlumber (wpctl) is not installed"
+                        continue
+                    self.toggle_kind("volume")
                 elif ch in (ord("t"), ord("T")):
                     self.idx["actions"] = 4
                     self.activate_action(4)

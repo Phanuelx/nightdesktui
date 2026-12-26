@@ -21,6 +21,7 @@ CAL_UI = os.path.join(HOME, ".local/bin/polybar-calendar-curses")
 DASH_UI = os.path.join(HOME, ".local/bin/polybar-dashboard-curses")
 FILES_UI = os.path.join(HOME, ".local/bin/polybar-files-curses")
 WIFI_UI = os.path.join(HOME, ".local/bin/polybar-wifi-curses")
+VOLUME_UI = os.path.join(HOME, ".local/bin/polybar-volume-curses")
 COLORS_JSON = os.path.join(HOME, ".config", "polybar", "colors.json")
 
 FALLBACK = {
@@ -70,6 +71,15 @@ KINDS = {
         "height": 690,
         "cols": 88,
         "rows": 30,
+        "anchor": "center",
+    },
+    "volume": {
+        "argv": [sys.executable, VOLUME_UI],
+        "title": "Volume",
+        "width": 860,
+        "height": 640,
+        "cols": 84,
+        "rows": 27,
         "anchor": "center",
     },
     "calendar": {

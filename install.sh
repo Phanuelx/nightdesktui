@@ -63,7 +63,7 @@ then
 fi
 
 missing_optional=""
-for tool in gio xdg-open udisksctl ncdu nvidia-smi nmcli xprop xfconf-query polybar-msg timedatectl xwininfo; do
+for tool in gio xdg-open udisksctl wpctl ncdu nvidia-smi nmcli xprop xfconf-query polybar-msg timedatectl xwininfo; do
     if ! command -v "$tool" >/dev/null 2>&1; then
         missing_optional="${missing_optional:+$missing_optional, }$tool"
     fi

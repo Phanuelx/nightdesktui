@@ -1,0 +1,496 @@
+#!/usr/bin/env python3
+"""Simple PipeWire/WirePlumber volume control for the Polybar TUI panel."""
+import curses
+import locale
+import os
+import signal
+import sys
+import threading
+import time
+
+os.environ.setdefault("ESCDELAY", "25")
+HOME = os.path.expanduser("~")
+_HERE = os.path.dirname(os.path.realpath(__file__))
+for _lib in (os.path.join(HOME, ".local", "lib"),
+             os.path.join(os.path.dirname(_HERE), "lib")):
+    if _lib not in sys.path:
+        sys.path.insert(0, _lib)
+
+import tui_audio as audio  # noqa: E402
+import tui_theme as tt  # noqa: E402
+
+SPEAKER_ICON = "\uf028"
+MUTE_ICON = "\uf026"
+SPINNER = "|/-\\"
+
+
+def level_role(volume):
+    pct = volume * 100.0
+    if pct >= 70:
+        return "green"
+    if pct >= 35:
+        return "amber"
+    return "red"
+
+
+class VolumeApp:
+    def __init__(self):
+        self.theme = tt.Theme()
+        self.scr = None
+        self.state = {"ok": True, "error": "", "outputs": []}
+        self.outputs = []
+        self.selected = 0
+        self.scroll = 0
+        self.loading = False
+        self.load_lock = threading.Lock()
+        self.load_results = []
+        self.msg = ""
+        self.msg_role = "foreground-alt"
+        self.running = True
+        self._start_load()
+
+    # background data
+    def _start_load(self):
+        if self.loading:
+            return False
+        self.loading = True
+        selected_id = None
+        entry = self.selected_entry()
+        if entry is not None:
+            selected_id = entry["id"]
+        self.load_results = []
+
+        def work():
+            result = audio.collect_outputs()
+            with self.load_lock:
+                self.load_results.append((result, selected_id))
+
+        threading.Thread(target=work, daemon=True).start()
+        return True
+
+    def _poll_load(self):
+        with self.load_lock:
+            results = self.load_results
+            self.load_results = []
+        changed = False
+        for state, selected_id in results:
+            self.loading = False
+            self._apply_state(state, selected_id)
+            changed = True
+        return changed
+
+    def _apply_state(self, state, selected_id):
+        self.state = state
+        self.outputs = list(state.get("outputs", []))
+        if not state.get("ok", True):
+            self.set_msg(state.get("error", "WirePlumber unavailable"), "red")
+            if not self.outputs:
+                self.selected = 0
+                self.scroll = 0
+                return
+        if not self.outputs:
+            self.selected = 0
+            self.scroll = 0
+            return
+        idx = None
+        if selected_id is not None:
+            for i, entry in enumerate(self.outputs):
+                if entry["id"] == selected_id:
+                    idx = i
+                    break
+        if idx is None:
+            for i, entry in enumerate(self.outputs):
+                if entry.get("is_default"):
+                    idx = i
+                    break
+        if idx is None:
+            idx = min(max(0, self.selected), len(self.outputs) - 1)
+        self.selected = idx
+
+    def set_msg(self, text, role="foreground-alt"):
+        self.msg = text
+        self.msg_role = role
+
+    def selected_entry(self):
+        if 0 <= self.selected < len(self.outputs):
+            return self.outputs[self.selected]
+        return None
+
+    def default_entry(self):
+        for entry in self.outputs:
+            if entry.get("is_default"):
+                return entry
+        return self.outputs[0] if self.outputs else None
+
+    def move_selection(self, delta):
+        if not self.outputs:
+            return
+        self.selected = max(0, min(len(self.outputs) - 1, self.selected + delta))
+        self.msg = ""
+
+    def select_index(self, index):
+        if not self.outputs:
+            return
+        self.selected = max(0, min(len(self.outputs) - 1, index))
+        self.msg = ""
+
+    # actions
+    def adjust_volume(self, delta):
+        entry = self.selected_entry()
+        if entry is None:
+            return
+        ok, error = audio.set_volume(entry["id"], delta)
+        if not ok:
+            self.set_msg(error or "Volume change failed", "red")
+            return
+        volume, muted = audio.get_volume(entry["id"])
+        if volume is not None:
+            entry["volume"] = volume
+            entry["muted"] = muted
+        pct = int(round(entry["volume"] * 100))
+        suffix = "  ·  muted" if entry["muted"] else ""
+        self.set_msg(f"{entry['name']}  ·  {pct}%{suffix}", "foreground-alt")
+
+    def toggle_mute(self):
+        entry = self.selected_entry()
+        if entry is None:
+            return
+        ok, error = audio.set_mute(entry["id"], "toggle")
+        if not ok:
+            self.set_msg(error or "Mute toggle failed", "red")
+            return
+        volume, muted = audio.get_volume(entry["id"])
+        if volume is not None:
+            entry["volume"] = volume
+            entry["muted"] = muted
+        state = "Muted" if entry["muted"] else "Unmuted"
+        self.set_msg(f"{state} {entry['name']}", "amber" if entry["muted"] else "green")
+
+    def make_default(self):
+        entry = self.selected_entry()
+        if entry is None:
+            return
+        if entry.get("is_default"):
+            self.set_msg(f"{entry['name']} is already the default output", "foreground-alt")
+            return
+        ok, error = audio.set_default(entry["id"])
+        if not ok:
+            self.set_msg(error or "Could not set default output", "red")
+            return
+        for item in self.outputs:
+            item["is_default"] = item["id"] == entry["id"]
+        self.set_msg(f"Default output: {entry['name']}", "green")
+
+    def rescan(self):
+        if self.loading:
+            self.set_msg("Refreshing is already in progress", "dim")
+            return
+        self.set_msg("Refreshing audio outputs...", "sky")
+        self._start_load()
+
+    # drawing
+    def _overlay_card(self, title, width, height, accent="sky"):
+        h, w = self.scr.getmaxyx()
+        bw = min(max(36, width), w - 6)
+        bh = min(max(4, height), h - 4)
+        bx = max(1, (w - bw) // 2)
+        by = max(1, (h - bh) // 2)
+        return tt.draw_card(self.scr, self.theme, by, bx, bh, bw, title,
+                            accent=accent, bg="surface-hi"), (bx, by, bw, bh)
+
+    def draw_bar(self, scr, y, x, width, volume, accent, bg):
+        width = max(1, width)
+        filled = int(round(max(0.0, min(1.0, volume)) * width))
+        if filled:
+            tt.put(scr, y, x, "█" * filled, self.theme.attr(accent, bg, bold=True))
+        if filled < width:
+            tt.put(scr, y, x + filled, "░" * (width - filled),
+                   self.theme.attr("dim", bg))
+
+    def show_help(self):
+        sections = [
+            ("NAVIGATION", [
+                ("↑↓ / j k", "move selection"),
+                ("PgUp / PgDn", "move by a page"),
+                ("Home / End", "first or last output"),
+                ("q / Esc", "close the volume view"),
+            ]),
+            ("VOLUME", [
+                ("Left / -", "lower selected output volume by 5%"),
+                ("Right / +", "raise selected output volume by 5%"),
+                ("m", "mute or unmute selected output"),
+                ("Enter", "make selected output the system default"),
+                ("r / F5", "refresh output list and volume levels"),
+            ]),
+            ("NOTES", [
+                ("default", "output used by new audio streams"),
+                ("outputs", "PipeWire sinks and combined output filters"),
+                ("mute icon", "output is currently muted"),
+            ]),
+        ]
+        top = 0
+        try:
+            self.scr.timeout(-1)
+            while True:
+                h, w = self.scr.getmaxyx()
+                bw = min(80, w - 6)
+                lines = []
+                for head, items in sections:
+                    lines.append(("head", head))
+                    for key, desc in items:
+                        lines.append(("item", f" {key:<16} {desc}"))
+                    lines.append(("blank", ""))
+                bh = min(len(lines) + 3, max(3, h - 4))
+                inner, _rect = self._overlay_card("VOLUME · HELP", bw, bh, "sky")
+                visible = max_top = 0
+                if inner:
+                    ix, iy, iw, ih = inner
+                    visible = max(1, ih - 1)
+                    max_top = max(0, len(lines) - visible)
+                    top = min(max(0, top), max_top)
+                    for li, (kind, text) in enumerate(lines[top:top + visible]):
+                        if kind == "head":
+                            tt.put(self.scr, iy + li, ix + 1, text,
+                                   self.theme.attr("pink", "surface-hi", bold=True))
+                        elif kind == "item":
+                            tt.put(self.scr, iy + li, ix + 1, tt.fit(text, iw - 2),
+                                   self.theme.attr("foreground-alt", "surface-hi"))
+                    footer = "↑↓ / PgUp / PgDn scroll · any other key closes"
+                    if max_top > 0:
+                        last = min(len(lines), top + visible)
+                        footer = f"{top + 1}-{last}/{len(lines)}  " + footer
+                    tt.put(self.scr, iy + ih - 1, ix + 1,
+                           tt.fit(footer, iw - 2),
+                           self.theme.attr("dim", "surface-hi"))
+                self.scr.refresh()
+                ch = self.scr.getch()
+                if ch == -1:
+                    continue
+                if ch == curses.KEY_RESIZE:
+                    continue
+                if ch in (curses.KEY_DOWN, ord("j")):
+                    top = min(max_top, top + 1)
+                elif ch in (curses.KEY_UP, ord("k")):
+                    top = max(0, top - 1)
+                elif ch == curses.KEY_NPAGE:
+                    top = min(max_top, top + max(1, visible - 1))
+                elif ch == curses.KEY_PPAGE:
+                    top = max(0, top - max(1, visible - 1))
+                elif ch == curses.KEY_HOME:
+                    top = 0
+                elif ch == curses.KEY_END:
+                    top = max_top
+                else:
+                    return
+        finally:
+            try:
+                self.scr.timeout(-1)
+            except curses.error:
+                pass
+
+    def draw(self, scr):
+        h, w = scr.getmaxyx()
+        t = self.theme
+        scr.erase()
+        if h < 17 or w < 64:
+            tt.put(scr, max(0, h // 2 - 1), 2, "VOLUME", t.attr("pink", bold=True))
+            tt.put(scr, max(0, h // 2), 2,
+                   f"Resize panel: need at least 64x17 (now {w}x{h})",
+                   t.attr("dim"))
+            scr.refresh()
+            return
+        state = self.state
+        default = self.default_entry()
+        # header
+        header_icon = MUTE_ICON if (default and default["muted"]) else SPEAKER_ICON
+        icon_role = "red" if (default and default["muted"]) else "sky"
+        tt.put(scr, 0, 1, header_icon, t.attr(icon_role, bold=True))
+        tt.put(scr, 0, 3, "Volume", t.attr("pink", bold=True))
+        if not state.get("ok", True):
+            status = "unavailable"
+            status_role = "red"
+        elif default is None:
+            status = "Scanning..." if self.loading else "No output"
+            status_role = "dim"
+        else:
+            pct = int(round(default["volume"] * 100))
+            if default["muted"]:
+                status = f"{pct}% · Muted"
+                status_role = "red"
+            else:
+                status = f"{pct}%"
+                status_role = level_role(default["volume"])
+        status = tt.fit(status, max(8, w - 16))
+        tt.put(scr, 0, max(1, w - tt.display_width(status) - 1), status,
+               t.attr(status_role, bold=True))
+        tt.put(scr, 1, 1, "─" * (w - 2), t.attr("separator"))
+        if state.get("ok", True):
+            if default is not None:
+                info = (f"Default: {default['name']}  ·  "
+                        f"{len(self.outputs)} output{'s' if len(self.outputs) != 1 else ''}"
+                        f"  ·  WirePlumber")
+            else:
+                info = "Default: none"
+            info_role = "foreground-alt"
+        else:
+            info = state.get("error", "WirePlumber unavailable")
+            info_role = "red"
+        tt.put(scr, 2, 1, tt.fit(info, w - 2), t.attr(info_role))
+
+        footer_sep = h - 3
+        card_y = 3
+        card_h = footer_sep - card_y
+        title_right = "scanning..." if self.loading else f"{len(self.outputs)} outputs"
+        inner = tt.draw_card(scr, t, card_y, 1, card_h, w - 2,
+                             "OUTPUT DEVICES", accent="sky", focused=True,
+                             title_right=title_right)
+        if inner:
+            ix, iy, iw, ih = inner
+            if not self.outputs:
+                if self.loading:
+                    spin = SPINNER[int(time.monotonic() * 8) % len(SPINNER)]
+                    msg = f"{spin}  Scanning audio outputs..."
+                elif not state.get("ok", True):
+                    msg = "WirePlumber is not available"
+                else:
+                    msg = "No audio outputs found. Press r to refresh."
+                tt.put(scr, iy + 1, ix + 2, tt.fit(msg, iw - 4),
+                       t.attr("dim", "surface"))
+            else:
+                if self.selected < self.scroll:
+                    self.scroll = self.selected
+                elif self.selected >= self.scroll + ih:
+                    self.scroll = self.selected - ih + 1
+                if self.scroll + ih > len(self.outputs):
+                    self.scroll = max(0, len(self.outputs) - ih)
+                if self.scroll < 0:
+                    self.scroll = 0
+                bar_w = 16
+                bar_x = ix + 10
+                name_x = bar_x + bar_w + 2
+                default_w = 8
+                default_x = ix + iw - default_w
+                name_w = max(8, default_x - name_x - 1)
+                for row_i in range(min(ih, len(self.outputs) - self.scroll)):
+                    ei = self.scroll + row_i
+                    entry = self.outputs[ei]
+                    ry = iy + row_i
+                    sel = ei == self.selected
+                    bg = "surface-hi" if sel else "surface"
+                    if sel:
+                        tt.fill_line(scr, ry, ix, iw, t.attr("foreground", bg))
+                    tt.put(scr, ry, ix, "▌" if sel else " ",
+                           t.attr("pink" if sel else "dim", bg))
+                    icon = MUTE_ICON if entry["muted"] else SPEAKER_ICON
+                    if entry["muted"]:
+                        irole = "red"
+                    elif entry.get("is_default"):
+                        irole = "pink"
+                    else:
+                        irole = "foreground-alt"
+                    tt.put(scr, ry, ix + 1, icon, t.attr(irole, bg, bold=sel))
+                    pct = int(round(entry["volume"] * 100))
+                    prole = "red" if entry["muted"] else level_role(entry["volume"])
+                    tt.put(scr, ry, ix + 4, f"{pct:3d}%",
+                           t.attr(prole, bg, bold=True))
+                    self.draw_bar(scr, ry, bar_x, bar_w, entry["volume"],
+                                  "red" if entry["muted"] else prole, bg)
+                    tt.put(scr, ry, name_x, tt.fit(entry["name"], name_w),
+                           t.attr("foreground" if sel else "foreground-alt",
+                                  bg, bold=sel))
+                    if entry.get("is_default"):
+                        tt.put(scr, ry, default_x, "default",
+                               t.attr("pink", bg, bold=sel))
+
+        tt.put(scr, footer_sep, 1, "─" * (w - 2), t.attr("separator"))
+        hints = ("↑↓ select · -/+ volume · m mute · ↵ default · "
+                 "r refresh · ? help · q quit")
+        tt.put(scr, footer_sep + 1, 1, tt.fit(hints, w - 2), t.attr("dim"))
+        if self.msg:
+            left = self.msg
+            left_attr = t.attr(self.msg_role, bold=True)
+        else:
+            entry = self.selected_entry()
+            if entry is not None:
+                pct = int(round(entry["volume"] * 100))
+                state_txt = "muted" if entry["muted"] else "unmuted"
+                left = f"{entry['name']}  ·  {pct}%  ·  {state_txt}"
+                left_attr = t.attr("dim")
+            else:
+                left = "Select an output to adjust its volume"
+                left_attr = t.attr("dim")
+        tt.put(scr, footer_sep + 2, 1, tt.fit(left, w - 2), left_attr)
+        scr.refresh()
+
+    def run(self, scr):
+        self.scr = scr
+        self.theme.init()
+        scr.bkgd(" ", self.theme.attr("foreground", "background"))
+        try:
+            curses.curs_set(0)
+        except curses.error:
+            pass
+        scr.keypad(True)
+        scr.timeout(80)
+        try:
+            while self.running:
+                self._poll_load()
+                self.draw(scr)
+                scr.timeout(80 if self.loading else -1)
+                try:
+                    ch = scr.getch()
+                except KeyboardInterrupt:
+                    break
+                if ch == -1:
+                    continue
+                h, w = scr.getmaxyx()
+                if h < 17 or w < 64:
+                    if ch in (ord("q"), 27, 3):
+                        break
+                    continue
+                if ch == curses.KEY_RESIZE:
+                    continue
+                if ch in (ord("q"), 27, 3):
+                    break
+                if ch in (curses.KEY_UP, ord("k")):
+                    self.move_selection(-1)
+                elif ch in (curses.KEY_DOWN, ord("j")):
+                    self.move_selection(1)
+                elif ch == curses.KEY_PPAGE:
+                    self.move_selection(-6)
+                elif ch == curses.KEY_NPAGE:
+                    self.move_selection(6)
+                elif ch == curses.KEY_HOME:
+                    self.select_index(0)
+                elif ch == curses.KEY_END:
+                    self.select_index(len(self.outputs) - 1)
+                elif ch in (curses.KEY_LEFT, ord("-"), ord("_")):
+                    self.adjust_volume(-1)
+                elif ch in (curses.KEY_RIGHT, ord("+"), ord("=")):
+                    self.adjust_volume(1)
+                elif ch in (ord("m"), ord("M")):
+                    self.toggle_mute()
+                elif ch in (10, 13, curses.KEY_ENTER):
+                    self.make_default()
+                elif ch in (ord("r"), curses.KEY_F5):
+                    self.rescan()
+                elif ch == ord("?"):
+                    self.show_help()
+        finally:
+            try:
+                curses.curs_set(0)
+            except curses.error:
+                pass
+
+
+def main(scr):
+    VolumeApp().run(scr)
+
+
+if __name__ == "__main__":
+    locale.setlocale(locale.LC_ALL, "")
+    signal.signal(signal.SIGTERM, lambda *_a: sys.exit(0))
+    try:
+        curses.wrapper(main)
+    except KeyboardInterrupt:
+        pass
