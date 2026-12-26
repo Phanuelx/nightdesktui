@@ -318,6 +318,8 @@ class FileManager:
         self.focus = "files"
         self.place_idx = 0
         self.mounts = []
+        self.unmounted = []
+        self.mounts_loaded = False
         self.mounts_loading = False
         self.mount_results = []
         self.bookmarks = read_bookmarks()
@@ -449,13 +451,31 @@ class FileManager:
 
         def work():
             try:
-                data = tt.disk_mounts()
+                data = tt.disk_snapshot()
             except Exception:
-                data = []
+                data = {"mounts": [], "unmounted": []}
             with self.bg_lock:
                 self.mount_results.append(data)
 
         threading.Thread(target=work, daemon=True).start()
+
+    def mount_unmounted(self, dev):
+        label = dev.get("label") or dev.get("name") or dev["device"]
+        device = dev["device"]
+        self.set_msg(f"Mounting {label}...", "sky")
+
+        def done(result):
+            target, error = result if isinstance(result, tuple) else ("", "mount failed")
+            if error:
+                self.set_msg(f"Mount failed: {error}", "red")
+                return
+            self.set_msg(f"Mounted {label}", "green")
+            self.refresh_mounts()
+            if target and os.path.isdir(target):
+                self.navigate_to(target, push=True, select_first=True, silent=True)
+
+        self._start_task(f"Mount {label}",
+                         lambda task: tt.mount_device(device), done)
 
     def current_mount_index(self):
         m = tt.mount_for_path(self.cwd, self.mounts)
@@ -598,7 +618,14 @@ class FileManager:
                 self.preview_cache.popitem(last=False)
             changed = True
         if mount_results:
-            self.mounts = mount_results[-1]
+            snapshot = mount_results[-1]
+            if isinstance(snapshot, dict):
+                self.mounts = snapshot.get("mounts", [])
+                self.unmounted = snapshot.get("unmounted", [])
+            else:
+                self.mounts = snapshot
+                self.unmounted = []
+            self.mounts_loaded = True
             self.mounts_loading = False
             self.last_mount_refresh = time.monotonic()
             changed = True
@@ -1283,7 +1310,7 @@ class FileManager:
                 ("Backspace / ←", "parent folder"),
                 ("Tab / Shift+Tab", "switch between Files and Places"),
                 ("~", "go home"),
-                ("1-9", "jump to mount point (Files pane)"),
+                ("1-9", "open mount or mount an unmounted drive"),
                 ("q / Esc", "close panel (Esc clears filter/selection first)"),
             ]),
             ("ORGANIZE", [
@@ -1302,7 +1329,7 @@ class FileManager:
                 ("d", "open ncdu disk analyzer here"),
             ]),
             ("MOUSE", [
-                ("click", "select item / sidebar place / mount / toolbar"),
+                ("click", "select item / place / mount / unmounted drive"),
                 ("double-click", "open folder or file"),
                 ("checkbox", "toggle multi-select"),
                 ("wheel", "scroll selection or moves"),
@@ -1499,8 +1526,8 @@ class FileManager:
     def _reset_hits(self):
         self.hits = {
             "toolbar": [], "header": [], "list": [], "place": [],
-            "mount": [], "storage": [], "menu": [], "list_box": None,
-            "sidebar_box": None, "storage_box": None,
+            "mount": [], "storage": [], "unmounted": [], "menu": [],
+            "list_box": None, "sidebar_box": None, "storage_box": None,
         }
 
     def draw(self, scr):
@@ -1575,8 +1602,8 @@ class FileManager:
             row = iy
             tt.put(scr, row, ix, tt.fit("FAVORITES", iw), t.attr("dim", "surface", bold=True))
             row += 1
-            mount_rows_needed = 2 + len(self.mounts) * 2
-            clip_rows = 3 if len(self.mounts) else 2
+            mount_rows_needed = 2 + len(self.mounts) * 2 + len(self.unmounted)
+            clip_rows = 3 if (self.mounts or self.unmounted) else 2
             place_avail = max(1, ih - 1 - 1 - mount_rows_needed - clip_rows)
             # keep the active place in view
             key_idx = self.place_idx if self.focus == "places" else (self.active_place_index() or 0)
@@ -1613,7 +1640,7 @@ class FileManager:
             if row < iy + ih:
                 tt.put(scr, row, ix, tt.fit("MOUNTS", iw), t.attr("dim", "surface", bold=True))
                 row += 1
-            if not self.mounts and row < iy + ih:
+            if not self.mounts and not self.unmounted and row < iy + ih:
                 tt.put(scr, row, ix, tt.fit("loading..." if self.mounts_loading else "none", iw),
                        t.attr("dim", "surface"))
                 row += 1
@@ -1627,7 +1654,9 @@ class FileManager:
                     tt.fill_line(scr, row, ix, iw, t.attr("foreground", bg))
                     tt.fill_line(scr, row + 1, ix, iw, t.attr("foreground", bg))
                 tt.put(scr, row, ix, "▌" if sel_m else " ", t.attr("pink" if sel_m else "dim", bg))
-                mlabel = "/" if m["mountpoint"] == "/" else ""
+                mlabel = m.get("label") or ""
+                if not mlabel:
+                    mlabel = "/" if m["mountpoint"] == "/" else ""
                 if not mlabel:
                     mp = m["mountpoint"]
                     mlabel = mp if len(mp) <= 16 else (os.path.basename(mp.rstrip("/")) or mp)
@@ -1645,6 +1674,16 @@ class FileManager:
                        t.attr("dim", bg))
                 self.hits["mount"].append((row, row + 1, ix, ix + iw, mi))
                 row += 2
+            for ui, dev in enumerate(self.unmounted):
+                if row >= iy + ih:
+                    break
+                tt.put(scr, row, ix, " ", t.attr("dim", "surface"))
+                tt.put(scr, row, ix + 1, "\uf0a0", t.attr("amber", "surface"))
+                dlabel = dev.get("label") or dev.get("name") or dev["device"]
+                tt.put(scr, row, ix + 3, tt.fit(dlabel, max(1, iw - 4)),
+                       t.attr("foreground-alt", "surface"))
+                self.hits["unmounted"].append((row, row, ix, ix + iw, ui))
+                row += 1
             if row < iy + ih:
                 row += 1
             if row + 1 < iy + ih:
@@ -1764,16 +1803,25 @@ class FileManager:
 
         # right column: storage
         nm = len(self.mounts)
-        if nm:
-            storage_inner = 4 * nm - 1
+        nu = len(self.unmounted)
+        if nm or nu:
+            storage_inner = (4 * nm + nu) if nu else max(3, 4 * nm - 1)
             storage_h = min(max(5, storage_inner + 2), max(5, main_h - 8))
         else:
             storage_h = 5
-        visible_mounts = min(nm, max(0, (storage_h - 1) // 4))
-        if nm and visible_mounts < nm:
-            storage_title = f"{visible_mounts} of {nm} mounts"
+        if not self.mounts_loaded and not nm and not nu:
+            storage_title = "loading..."
         else:
-            storage_title = f"{nm} mount{'s' if nm != 1 else ''}"
+            title_parts = []
+            visible_mounts = min(nm, max(0, (storage_h - 1) // 4))
+            if nm:
+                if visible_mounts < nm:
+                    title_parts.append(f"{visible_mounts} of {nm} mounts")
+                else:
+                    title_parts.append(f"{nm} mount{'s' if nm != 1 else ''}")
+            if nu:
+                title_parts.append(f"{nu} unmounted")
+            storage_title = " · ".join(title_parts) if title_parts else "none"
         inner = tt.draw_card(scr, t, main_y, x_right, storage_h, right_w,
                              "STORAGE", accent="green",
                              title_right=storage_title)
@@ -1781,7 +1829,7 @@ class FileManager:
             ix, iy, iw, ih = inner
             self.hits["storage_box"] = (ix, iy, iw, ih)
             cur_mi = self.current_mount_index()
-            if not self.mounts:
+            if not self.mounts and not self.unmounted:
                 msg = "Loading mounts..." if self.mounts_loading else "No mounted filesystems"
                 tt.put(scr, iy, ix + 1, tt.fit(msg, iw - 2), t.attr("dim", "surface"))
             for mi, m in enumerate(self.mounts):
@@ -1796,7 +1844,8 @@ class FileManager:
                     tt.fill_line(scr, ry + 2, ix, iw, t.attr("foreground", bg))
                 accent = tt_pct_role(m["percent"])
                 tt.put(scr, ry, ix, "▌" if sel_m else " ", t.attr("pink" if sel_m else "dim", bg))
-                label = tt.fit_path(m["mountpoint"], max(8, iw - 7))
+                label_src = m.get("label") or m["mountpoint"]
+                label = tt.fit_path(label_src, max(8, iw - 7))
                 tt.put(scr, ry, ix + 1, label,
                        t.attr("foreground" if sel_m else "foreground-alt", bg, bold=sel_m))
                 pct_txt = f"{m['percent']:3d}%"
@@ -1807,6 +1856,24 @@ class FileManager:
                 tt.put(scr, ry + 2, ix + 1, tt.fit(detail, iw - 2),
                        t.attr("dim" if not sel_m else "foreground-alt", bg))
                 self.hits["storage"].append((ry, ry + 2, ix, ix + iw, mi))
+            row_y = iy + (4 * nm if nm else 0)
+            for ui, dev in enumerate(self.unmounted):
+                if row_y >= iy + ih:
+                    break
+                dlabel = dev.get("label") or dev.get("name") or dev["device"]
+                size_txt = tt.hsize(dev.get("size", 0))
+                status_txt = "unmounted"
+                status_x = ix + iw - len(status_txt)
+                size_x = status_x - 2 - len(size_txt)
+                label_w = max(4, size_x - (ix + 2) - 1)
+                tt.put(scr, row_y, ix, "\uf0a0", t.attr("amber", "surface"))
+                tt.put(scr, row_y, ix + 2, tt.fit(dlabel, label_w),
+                       t.attr("foreground-alt", "surface"))
+                tt.put(scr, row_y, size_x, size_txt, t.attr("dim", "surface"))
+                tt.put(scr, row_y, status_x, status_txt,
+                       t.attr("amber", "surface"))
+                self.hits["unmounted"].append((row_y, row_y, ix, ix + iw, ui))
+                row_y += 1
 
         # right column: preview
         prev_y = main_y + storage_h + 1
@@ -2066,6 +2133,11 @@ class FileManager:
         for y1, y2, x1, x2, mi in self.hits.get("storage", []):
             if y1 <= my <= y2 and x1 <= mx < x2 and 0 <= mi < len(self.mounts):
                 self.navigate_to(self.mounts[mi]["mountpoint"], push=True)
+                return
+        # unmounted drives in sidebar or storage card
+        for y1, y2, x1, x2, ui in self.hits.get("unmounted", []):
+            if y1 <= my <= y2 and x1 <= mx < x2 and 0 <= ui < len(self.unmounted):
+                self.mount_unmounted(self.unmounted[ui])
                 return
         # file rows
         lb = self.hits.get("list_box")
@@ -2411,10 +2483,12 @@ class FileManager:
                     self.show_help()
                 elif ch == 3:
                     break
-                elif 49 <= ch <= 57:  # 1..9 mounts
+                elif 49 <= ch <= 57:  # 1..9 mounts and unmounted drives
                     mi = ch - 49
                     if mi < len(self.mounts):
                         self.navigate_to(self.mounts[mi]["mountpoint"], push=True)
+                    elif mi - len(self.mounts) < len(self.unmounted):
+                        self.mount_unmounted(self.unmounted[mi - len(self.mounts)])
         finally:
             self._shutdown_workers()
             self._maybe_save_state(force=True)

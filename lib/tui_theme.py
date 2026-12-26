@@ -3,6 +3,7 @@ import curses
 import json
 import os
 import shutil
+import subprocess
 import unicodedata
 
 HOME = os.path.expanduser("~")
@@ -482,6 +483,140 @@ def disk_mounts():
                             1 if m["mountpoint"].startswith("/boot") else 2,
                             m["mountpoint"]))
     return out
+
+
+def _flatten_lsblk(devices):
+    nodes = []
+
+    def walk(items):
+        for item in items or []:
+            if not isinstance(item, dict):
+                continue
+            nodes.append(item)
+            walk(item.get("children"))
+
+    walk(devices)
+    return nodes
+
+
+def _lsblk_nodes():
+    if not shutil.which("lsblk"):
+        return []
+    try:
+        result = subprocess.run(
+            ["lsblk", "-J", "-b", "-o",
+             "NAME,PATH,TYPE,FSTYPE,LABEL,SIZE,UUID,MOUNTPOINTS"],
+            capture_output=True, text=True, timeout=4, check=False)
+        data = json.loads(result.stdout or "{}")
+        return _flatten_lsblk(data.get("blockdevices", []))
+    except Exception:
+        return []
+
+
+def _node_path(node):
+    path = node.get("path") or ""
+    if not path and node.get("name"):
+        path = "/dev/" + str(node["name"])
+    return path
+
+
+def disk_snapshot():
+    """Mounted filesystems plus unmounted filesystem devices for Files."""
+    mounts = disk_mounts()
+    nodes = _lsblk_nodes()
+    labels = {}
+    for node in nodes:
+        path = _node_path(node)
+        label = (node.get("label") or "").strip()
+        if path and label:
+            labels[path] = label
+    for mount in mounts:
+        mount["label"] = labels.get(mount["device"], "")
+    unmounted = []
+    seen = set()
+    for node in nodes:
+        fstype = (node.get("fstype") or "").strip()
+        if not fstype or fstype in EXCLUDE_FS or fstype in ("swap", "crypto_LUKS"):
+            continue
+        path = _node_path(node)
+        if not path.startswith("/dev/") or path.startswith("/dev/loop"):
+            continue
+        mountpoints = [mp for mp in (node.get("mountpoints") or []) if mp]
+        if mountpoints or path in seen:
+            continue
+        seen.add(path)
+        label = (node.get("label") or "").strip() or node.get("name") or path
+        try:
+            size = int(node.get("size") or 0)
+        except (TypeError, ValueError):
+            size = 0
+        unmounted.append({
+            "device": path,
+            "name": node.get("name") or os.path.basename(path),
+            "label": label,
+            "fstype": fstype,
+            "size": size,
+            "uuid": node.get("uuid") or "",
+        })
+    unmounted.sort(key=lambda d: (d["label"].casefold(), d["device"]))
+    return {"mounts": mounts, "unmounted": unmounted}
+
+
+def _mountpoint_for_device(device):
+    for node in _lsblk_nodes():
+        if _node_path(node) == device:
+            for mountpoint in node.get("mountpoints") or []:
+                if mountpoint:
+                    return mountpoint
+    return ""
+
+
+def _error_text(result):
+    lines = [line.strip() for line in
+             ((result.stderr or "") + "\n" + (result.stdout or "")).splitlines()
+             if line.strip()]
+    if not lines:
+        return "command failed"
+    message = lines[-1]
+    if message.startswith("Error: "):
+        message = message[7:]
+    return message
+
+
+def mount_device(device):
+    if not shutil.which("udisksctl"):
+        return "", "udisksctl is not installed"
+    try:
+        result = subprocess.run(
+            ["udisksctl", "mount", "-b", device],
+            capture_output=True, text=True, timeout=25, check=False)
+    except Exception as exc:
+        return "", str(exc)
+    if result.returncode != 0:
+        target = _mountpoint_for_device(device)
+        if target:
+            return target, ""
+        return "", _error_text(result)
+    target = _mountpoint_for_device(device)
+    if not target:
+        text = (result.stdout or "").strip()
+        if " at " in text:
+            target = text.split(" at ", 1)[1].rstrip(".")
+    return target, ""
+
+
+def unmount_device(device):
+    if not shutil.which("udisksctl"):
+        return False, "udisksctl is not installed"
+    try:
+        result = subprocess.run(
+            ["udisksctl", "unmount", "-b", device],
+            capture_output=True, text=True, timeout=25, check=False)
+    except Exception as exc:
+        return False, str(exc)
+    if result.returncode == 0:
+        return True, ""
+    return False, _error_text(result)
 
 
 def mount_for_path(path, mounts):

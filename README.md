@@ -34,6 +34,9 @@ Screenshots use a demo home directory with sample files.
 ### Files
 
 - Directory browser with an async preview pane and storage panel.
+- Mounted drives and unmounted filesystem devices (for example an internal HDD
+  labelled `Drive D`) appear in the sidebar and storage card. Click an unmounted
+  drive or press its `1`-`9` number to mount it with `udisksctl` and open it.
 - Async folder scanning, async previews and background mount refreshes keep
   the interface responsive on large folders and slow mounts.
 - Copy, cut, paste and trash run in the background with a progress dialog and
@@ -97,6 +100,7 @@ Screenshots use a demo home directory with sample files.
   - `xclip`, `xsel` or `wl-clipboard` for copying paths to the clipboard
   - `ncdu` for the disk analyzer action
   - `xdg-open` for opening files
+  - `udisks2` (`udisksctl`) for mounting unmounted drives from Files
   - `gcc` and libX11 headers to build the `x11-above` helper
 
 On Debian/Ubuntu:
@@ -231,7 +235,7 @@ configuration.
 | `d` | open ncdu in the current folder |
 | `r` or `F5` | refresh folder, mounts and places |
 | `~` | go to the home folder |
-| `1`-`9` | open the matching mount point |
+| `1`-`9` | open a mount point or mount an unmounted drive |
 | `?` | open the help overlay |
 | `q` | close the panel |
 | Right-click | context actions for the clicked item |
