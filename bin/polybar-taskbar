@@ -1,0 +1,298 @@
+#!/usr/bin/env python3
+"""Compact icon-only Polybar taskbar for EWMH window managers."""
+import ctypes
+import ctypes.util
+import os
+import sys
+
+HOME = os.path.expanduser("~")
+_HERE = os.path.dirname(os.path.realpath(__file__))
+for _lib in (os.path.join(HOME, ".local", "lib"),
+             os.path.join(os.path.dirname(_HERE), "lib")):
+    if _lib not in sys.path:
+        sys.path.insert(0, _lib)
+
+import tui_taskbar as taskbar  # noqa: E402
+
+X11 = ctypes.CDLL(ctypes.util.find_library("X11") or "libX11.so.6")
+
+c_void_p = ctypes.c_void_p
+c_ulong = ctypes.c_ulong
+c_int = ctypes.c_int
+c_uint = ctypes.c_uint
+c_ubyte = ctypes.c_ubyte
+c_char_p = ctypes.c_char_p
+byref = ctypes.byref
+POINTER = ctypes.POINTER
+
+X11.XOpenDisplay.restype = c_void_p
+X11.XOpenDisplay.argtypes = [c_char_p]
+X11.XCloseDisplay.argtypes = [c_void_p]
+X11.XDefaultRootWindow.restype = c_ulong
+X11.XDefaultRootWindow.argtypes = [c_void_p]
+X11.XDefaultScreen.restype = c_int
+X11.XDefaultScreen.argtypes = [c_void_p]
+X11.XInternAtom.restype = c_ulong
+X11.XInternAtom.argtypes = [c_void_p, c_char_p, c_int]
+X11.XGetWindowProperty.restype = c_int
+X11.XGetWindowProperty.argtypes = [
+    c_void_p, c_ulong, c_ulong, ctypes.c_long, ctypes.c_long, c_int,
+    c_ulong, POINTER(c_ulong), POINTER(c_int), POINTER(c_ulong),
+    POINTER(c_ulong), POINTER(POINTER(c_ubyte)),
+]
+X11.XFree.argtypes = [c_void_p]
+X11.XSendEvent.restype = c_int
+X11.XSendEvent.argtypes = [c_void_p, c_ulong, c_int, ctypes.c_long, c_void_p]
+X11.XFlush.argtypes = [c_void_p]
+X11.XMapRaised.argtypes = [c_void_p, c_ulong]
+X11.XIconifyWindow.restype = c_int
+X11.XIconifyWindow.argtypes = [c_void_p, c_ulong, c_int]
+
+XErrorHandler = ctypes.CFUNCTYPE(c_int, c_void_p, c_void_p)
+
+
+def _ignore_x_error(_display, _event):
+    return 0
+
+
+_x_error_handler = XErrorHandler(_ignore_x_error)
+X11.XSetErrorHandler.restype = c_void_p
+X11.XSetErrorHandler.argtypes = [XErrorHandler]
+X11.XSetErrorHandler(_x_error_handler)
+
+XA_ATOM = 4
+XA_CARDINAL = 6
+XA_WINDOW = 33
+XA_STRING = 31
+ANY_PROPERTY = 0
+SUCCEEDED = 0
+
+SubstructureRedirectMask = 1 << 20
+SubstructureNotifyMask = 1 << 19
+
+_display = None
+_display_name = None
+_atoms = {}
+
+
+class XClientMessageEvent(ctypes.Structure):
+    _fields_ = [
+        ("type", c_int), ("serial", c_ulong), ("send_event", c_int),
+        ("display", c_void_p), ("window", c_ulong),
+        ("message_type", c_ulong), ("format", c_int),
+        ("data", ctypes.c_long * 5),
+    ]
+
+
+class XEvent(ctypes.Union):
+    _fields_ = [("type", c_int), ("xclient", XClientMessageEvent),
+                ("pad", ctypes.c_long * 24)]
+
+
+def open_display():
+    global _display, _display_name, _atoms
+    name = os.environ.get("DISPLAY", "")
+    if _display and name == _display_name:
+        return _display
+    display = X11.XOpenDisplay(None)
+    if not display:
+        return None
+    _display = display
+    _display_name = name
+    _atoms = {}
+    return display
+
+
+def atom(name):
+    if name not in _atoms:
+        _atoms[name] = X11.XInternAtom(_display, name.encode("ascii"), False)
+    return _atoms[name]
+
+
+def get_property(window, prop, prop_type):
+    if isinstance(prop, str):
+        prop = atom(prop)
+    actual_type = c_ulong()
+    actual_format = c_int()
+    nitems = c_ulong()
+    bytes_after = c_ulong()
+    data = POINTER(c_ubyte)()
+    status = X11.XGetWindowProperty(
+        _display, window, prop, 0, 4096, False, prop_type,
+        byref(actual_type), byref(actual_format), byref(nitems),
+        byref(bytes_after), byref(data),
+    )
+    if status != SUCCEEDED or not data:
+        return actual_format.value, []
+    try:
+        if actual_format.value == 32:
+            values = ctypes.cast(data, POINTER(c_ulong))
+            return 32, [values[i] for i in range(nitems.value)]
+        if actual_format.value == 8:
+            raw = ctypes.cast(data, POINTER(c_ubyte))
+            return 8, bytes(raw[i] for i in range(nitems.value))
+        return actual_format.value, []
+    finally:
+        X11.XFree(ctypes.cast(data, c_void_p))
+
+
+def root_window():
+    return X11.XDefaultRootWindow(_display)
+
+
+def decode_text(raw):
+    if isinstance(raw, str):
+        return raw
+    if not raw:
+        return ""
+    return bytes(raw).split(b"\x00", 1)[0].decode("utf-8", "replace").strip()
+
+
+def window_title(window):
+    _fmt, raw = get_property(window, atom("_NET_WM_NAME"), atom("UTF8_STRING"))
+    title = decode_text(raw)
+    if title:
+        return title
+    _fmt, raw = get_property(window, atom("WM_NAME"), ANY_PROPERTY)
+    if not raw:
+        return ""
+    return bytes(raw).split(b"\x00", 1)[0].decode("utf-8", "replace").strip()
+
+
+def window_class(window):
+    _fmt, raw = get_property(window, atom("WM_CLASS"), XA_STRING)
+    if not raw:
+        return ""
+    parts = [part for part in bytes(raw).split(b"\x00") if part]
+    if len(parts) >= 2:
+        return parts[1].decode("utf-8", "replace").strip()
+    if parts:
+        return parts[0].decode("utf-8", "replace").strip()
+    return ""
+
+
+def first_cardinal(prop):
+    _fmt, values = get_property(root_window(), prop, XA_CARDINAL)
+    return int(values[0]) if values else 0
+
+
+def client_list():
+    root = root_window()
+    _fmt, windows = get_property(root, atom("_NET_CLIENT_LIST"), XA_WINDOW)
+    _fmt, active_values = get_property(root, atom("_NET_ACTIVE_WINDOW"), XA_WINDOW)
+    active = int(active_values[0]) if active_values else 0
+    current_desktop = first_cardinal("_NET_CURRENT_DESKTOP")
+
+    skip_states = {
+        atom("_NET_WM_STATE_SKIP_TASKBAR"),
+        atom("_NET_WM_STATE_SKIP_PAGER"),
+    }
+    hidden_state = atom("_NET_WM_STATE_HIDDEN")
+    skip_types = {
+        atom("_NET_WM_WINDOW_TYPE_DOCK"),
+        atom("_NET_WM_WINDOW_TYPE_DESKTOP"),
+        atom("_NET_WM_WINDOW_TYPE_TOOLTIP"),
+        atom("_NET_WM_WINDOW_TYPE_MENU"),
+        atom("_NET_WM_WINDOW_TYPE_UTILITY"),
+        atom("_NET_WM_WINDOW_TYPE_DIALOG"),
+    }
+
+    entries = []
+    for window in windows:
+        window = int(window)
+        _fmt, states = get_property(window, atom("_NET_WM_STATE"), XA_ATOM)
+        state_set = set(states)
+        if state_set & skip_states:
+            continue
+        _fmt, types = get_property(window, atom("_NET_WM_WINDOW_TYPE"), XA_ATOM)
+        if set(types) & skip_types:
+            continue
+        title = window_title(window)
+        if not title:
+            continue
+        if "polybar-main" in title or title == "Desktop":
+            continue
+        _fmt, desktop_values = get_property(
+            window, atom("_NET_WM_DESKTOP"), XA_CARDINAL)
+        desktop = int(desktop_values[0]) if desktop_values else taskbar.STICKY_DESKTOP
+        if desktop not in (current_desktop, taskbar.STICKY_DESKTOP):
+            continue
+        entries.append({
+            "id": hex(window),
+            "window": window,
+            "class": window_class(window),
+            "title": title,
+            "active": window == active,
+            "minimized": hidden_state in state_set,
+        })
+    return entries, hex(active) if active else None
+
+
+def send_client_message(window, message_type, data0, data1=0, data2=0):
+    event = XEvent()
+    event.xclient.type = 33
+    event.xclient.serial = 0
+    event.xclient.send_event = 1
+    event.xclient.display = _display
+    event.xclient.window = window
+    event.xclient.message_type = atom(message_type)
+    event.xclient.format = 32
+    event.xclient.data[0] = data0
+    event.xclient.data[1] = data1
+    event.xclient.data[2] = data2
+    X11.XSendEvent(
+        _display, root_window(), False,
+        SubstructureRedirectMask | SubstructureNotifyMask,
+        ctypes.byref(event),
+    )
+
+
+def load_colors():
+    path = os.path.join(HOME, ".config", "polybar", "colors.sh")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return taskbar.parse_colors(fh.read())
+    except OSError:
+        return dict(taskbar.DEFAULT_COLORS)
+
+
+def run_action(action, raw_window):
+    if action not in ("focus", "minimize", "close"):
+        return 2
+    try:
+        window = int(raw_window, 0)
+    except (TypeError, ValueError):
+        return 2
+    if window <= 0:
+        return 2
+    if not open_display():
+        return 1
+    if action == "focus":
+        X11.XMapRaised(_display, window)
+        send_client_message(window, "_NET_ACTIVE_WINDOW", 2, 0, 0)
+    elif action == "minimize":
+        X11.XIconifyWindow(_display, window, X11.XDefaultScreen(_display))
+    else:
+        send_client_message(window, "_NET_CLOSE_WINDOW", 0, 2, 0)
+    X11.XFlush(_display)
+    X11.XCloseDisplay(_display)
+    return 0
+
+
+def main():
+    if len(sys.argv) >= 2:
+        if len(sys.argv) < 3:
+            return 2
+        return run_action(sys.argv[1], sys.argv[2])
+    if not open_display():
+        return 1
+    entries, active_id = client_list()
+    command = os.path.abspath(__file__)
+    output = taskbar.render(entries, active_id, load_colors(), command)
+    X11.XCloseDisplay(_display)
+    sys.stdout.write(output)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

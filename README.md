@@ -163,6 +163,14 @@ if you do not have one). The example launcher formats are Nerd Font icons, and
 the status modules work well with icon prefixes such as CPU, memory, GPU,
 volume, Wi-Fi and power glyphs.
 
+The optional `polybar-taskbar` module displays compact app icons for windows on
+the current workspace instead of long window titles. The active window is
+highlighted, minimized windows are dimmed, and clicking an icon focuses or
+minimizes that window. At most five icons are shown, followed by a `+N` count
+when more windows are open; clicking `+N` focuses the next hidden window. This
+keeps the taskbar width fixed so it never pushes the right side of the bar off
+screen.
+
 ## Commands and desktop shortcuts
 
 `polybar-tui` is the command that talks to the resident host:
@@ -407,8 +415,8 @@ python3 -m unittest discover -s tests -v
 ## Repository layout
 
 ```text
-bin/              polybar-tui host, dashboard, files, apps, calendar, palette helper
-lib/              tui_theme.py, tui_audio.py, tui_wifi.py, tui_ops.py, tui_state.py, tui_terminal.py, polybar_apps.py
+bin/              polybar-tui host, dashboard, files, apps, calendar, volume, taskbar, palette helper
+lib/              tui_theme.py, tui_audio.py, tui_wifi.py, tui_taskbar.py, tui_ops.py, tui_state.py, tui_terminal.py, polybar_apps.py
 helpers/          x11-above.c
 examples/         Polybar modules, default palette files, autostart desktop entry
 docs/screenshots/ README screenshots
