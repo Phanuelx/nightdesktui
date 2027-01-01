@@ -174,9 +174,10 @@ button. Values stay in the foreground color while icons are dim, and accent
 colors are kept for state changes: temperature warnings, weak Wi-Fi, muted
 audio and the power button. Wi-Fi uses signal-strength icons, volume uses
 level icons from `wpctl` capped at 150% on the bar (scroll to adjust by 5%,
-boosted values turn orange), and the GPU module shows the busiest NVIDIA GPU
-so multi-GPU systems stay compact. Clicking CPU or memory opens `btop`, GPU opens `nvtop`, and the
-network, volume and clock icons open the Night Desk panels.
+boosted values turn orange), and the GPU module shows every NVIDIA GPU in
+index order as utilization and temperature pairs. Clicking CPU or memory
+opens `btop`, GPU opens `nvtop`, and the network, volume and clock icons open
+the Night Desk panels.
 
 The optional `polybar-taskbar` module displays compact app icons for windows on
 the current workspace instead of long window titles. The active window is
