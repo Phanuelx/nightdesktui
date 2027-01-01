@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+"""CPU usage and package temperature with a matching Nerd Font icon."""
+import glob
+import os
+import time
+
+HOME = os.path.expanduser("~")
+CACHE = os.path.join(HOME, ".cache", "polybar-cpu.state")
+COLORS_SH = os.path.join(HOME, ".config", "polybar", "colors.sh")
+
+colors = {
+    "C_FG": "#e6e8ea",
+    "C_FG_ALT": "#aeb8c2",
+    "C_DIM": "#7d98b0",
+    "C_GREEN": "#97d8cc",
+    "C_YELLOW": "#e7dda6",
+    "C_RED": "#dd9488",
+}
+try:
+    with open(COLORS_SH, encoding="utf-8") as fh:
+        for line in fh:
+            if "=" in line and line.startswith("C_"):
+                key, value = line.split("=", 1)
+                colors[key.strip()] = value.strip().strip("'\"")
+except OSError:
+    pass
+
+ICON = "\U000f0ee0"  # md-cpu_64_bit
+
+
+def read_cpu():
+    with open("/proc/stat", encoding="ascii") as fh:
+        parts = fh.readline().split()
+    values = [int(v) for v in parts[1:]]
+    total = sum(values)
+    idle = values[3] + (values[4] if len(values) > 4 else 0)
+    return total, idle
+
+
+def cpu_usage():
+    now = time.time()
+    prev_total = prev_idle = 0
+    prev_time = 0.0
+    try:
+        with open(CACHE, encoding="ascii") as fh:
+            fields = fh.read().split()
+        prev_total, prev_idle, prev_time = int(fields[0]), int(fields[1]), float(fields[2])
+    except Exception:
+        pass
+
+    total, idle = read_cpu()
+    if not prev_total or now - prev_time > 8:
+        total1, idle1 = read_cpu()
+        time.sleep(0.18)
+        total, idle = read_cpu()
+        prev_total, prev_idle = total1, idle1
+
+    delta_total = total - prev_total
+    delta_idle = idle - prev_idle
+    usage = 0 if delta_total <= 0 else round(
+        max(0.0, min(100.0, 100.0 * (delta_total - delta_idle) / delta_total)))
+
+    try:
+        os.makedirs(os.path.dirname(CACHE), exist_ok=True)
+        tmp = CACHE + ".tmp"
+        with open(tmp, "w", encoding="ascii") as fh:
+            fh.write(f"{total} {idle} {now}\n")
+        os.replace(tmp, CACHE)
+    except OSError:
+        pass
+    return usage
+
+
+def cpu_temp():
+    for hwmon in glob.glob("/sys/class/hwmon/hwmon*"):
+        try:
+            with open(os.path.join(hwmon, "name"), encoding="ascii") as fh:
+                name = fh.read().strip()
+        except OSError:
+            continue
+        if name not in ("coretemp", "k10temp", "zenpower"):
+            continue
+        package = os.path.join(hwmon, "temp1_input")
+        if os.path.isfile(package):
+            try:
+                with open(package, encoding="ascii") as fh:
+                    return round(int(fh.read().strip()) / 1000)
+            except (OSError, ValueError):
+                pass
+        values = []
+        for path in glob.glob(os.path.join(hwmon, "temp*_input")):
+            try:
+                with open(path, encoding="ascii") as fh:
+                    values.append(int(fh.read().strip()))
+            except (OSError, ValueError):
+                pass
+        if values:
+            return round(max(values) / 1000)
+    return None
+
+
+usage = cpu_usage()
+temp = cpu_temp()
+dim = colors["C_DIM"]
+fg = colors["C_FG"]
+alt = colors["C_FG_ALT"]
+usage_color = colors["C_RED"] if usage >= 90 else fg
+out = (
+    f"%{{T4}}%{{F{dim}}}{ICON}%{{F-}}%{{T-}} "
+    f"%{{F{usage_color}}}{usage}%%{{F-}}"
+)
+if temp is not None:
+    if temp >= 75:
+        temp_color = colors["C_RED"]
+    elif temp >= 60:
+        temp_color = colors["C_YELLOW"]
+    else:
+        temp_color = alt
+    out += f" %{{F{temp_color}}}{temp}\u00b0%{{F-}}"
+print(out, end="")

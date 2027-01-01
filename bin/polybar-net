@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Wi-Fi or Ethernet status icon, using signal strength and health colours.
+set -u
+export LC_ALL=C
+
+COLORS_SH="$HOME/.config/polybar/colors.sh"
+C_GREEN="#97d8cc"; C_YELLOW="#e7dda6"; C_RED="#dd9488"
+[ -r "$COLORS_SH" ] && . "$COLORS_SH"
+
+ICON_WIFI_4="󰤨"
+ICON_WIFI_3="󰤥"
+ICON_WIFI_2="󰤢"
+ICON_WIFI_1="󰤟"
+ICON_WIFI_OFF="󰖪"
+ICON_ETH="󰈀"
+
+iface=$(ip route get 1.1.1.1 2>/dev/null | awk '{for (i=1;i<=NF;i++) if ($i=="dev") {print $(i+1); exit}}')
+if [ -z "${iface:-}" ]; then
+  printf '%%{T4}%%{F%s}%s%%{F-}%%{T-}' "$C_RED" "$ICON_WIFI_OFF"
+  exit 0
+fi
+
+if [ -d "/sys/class/net/$iface/wireless" ]; then
+  signal=$(nmcli -t -f ACTIVE,SIGNAL dev wifi 2>/dev/null | awk -F: '$1=="yes" {print $2; exit}')
+  if ! [[ "${signal:-}" =~ ^[0-9]+$ ]]; then
+    printf '%%{T4}%%{F%s}%s%%{F-}%%{T-}' "$C_RED" "$ICON_WIFI_OFF"
+    exit 0
+  fi
+  if [ "$signal" -ge 75 ]; then
+    icon="$ICON_WIFI_4"
+  elif [ "$signal" -ge 50 ]; then
+    icon="$ICON_WIFI_3"
+  elif [ "$signal" -ge 25 ]; then
+    icon="$ICON_WIFI_2"
+  else
+    icon="$ICON_WIFI_1"
+  fi
+  if [ "$signal" -ge 60 ]; then
+    color="$C_GREEN"
+  elif [ "$signal" -ge 35 ]; then
+    color="$C_YELLOW"
+  else
+    color="$C_RED"
+  fi
+  printf '%%{T4}%%{F%s}%s%%{F-}%%{T-}' "$color" "$icon"
+else
+  printf '%%{T4}%%{F%s}%s%%{F-}%%{T-}' "$C_GREEN" "$ICON_ETH"
+fi

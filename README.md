@@ -150,18 +150,31 @@ To start it on login, copy `examples/polybar-tui.desktop` to
 
 ## Polybar setup
 
-Add the modules from `examples/polybar-modules.ini` to your Polybar config
-and add `panel` and `files` to `modules-left`, for example:
+Add the modules from `examples/polybar-modules.ini` to your Polybar config.
+The example defines the left launchers, the fixed-width taskbar and the
+right-side status group:
 
 ```ini
 modules-left = menu sep panel sep files sep workspaces sep taskbar
+modules-right = cpu memory gpu sep wifi pulseaudio sep clock sep tray power
 ```
 
-The modules use `${colors.pink}` and `${colors.green}`, so your Polybar
-config needs the `colors.ini` file included (the example palette is installed
-if you do not have one). The example launcher formats are Nerd Font icons, and
-the status modules work well with icon prefixes such as CPU, memory, GPU,
-volume, Wi-Fi and power glyphs.
+The modules use colors from `${colors.*}`, so your Polybar config needs the
+`colors.ini` file included (the example palette is installed if you do not
+have one). All icons come from the Nerd Font Material Design set and use the
+large icon font (`font-3 = "BlexMono Nerd Font Mono:style=Bold:size=18;6"`);
+`install.sh` puts the CPU, GPU, Wi-Fi, clock and volume scripts in
+`~/.local/bin`.
+
+The right side uses thin separators only between logical groups: CPU, memory
+and GPU statistics, Wi-Fi and volume, the clock, then the tray and power
+button. Values stay in the foreground color while icons are dim, and accent
+colors are kept for state changes: temperature warnings, weak Wi-Fi, muted
+audio and the power button. Wi-Fi uses signal-strength icons, volume uses
+level icons from `wpctl` capped at 100% on the bar (scroll to adjust by 5%),
+and the GPU module shows the busiest NVIDIA GPU so multi-GPU systems stay
+compact. Clicking CPU or memory opens `btop`, GPU opens `nvtop`, and the
+network, volume and clock icons open the Night Desk panels.
 
 The optional `polybar-taskbar` module displays compact app icons for windows on
 the current workspace instead of long window titles. The active window is

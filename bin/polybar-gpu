@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# Busiest GPU utilization and temperature with a matching Nerd Font icon.
+set -u
+export LC_ALL=C
+
+COLORS_SH="$HOME/.config/polybar/colors.sh"
+C_FG="#e6e8ea"; C_FG_ALT="#aeb8c2"; C_DIM="#7d98b0"
+C_GREEN="#97d8cc"; C_YELLOW="#e7dda6"; C_RED="#dd9488"
+[ -r "$COLORS_SH" ] && . "$COLORS_SH"
+
+ICON="󰢮"
+
+if ! command -v nvidia-smi >/dev/null 2>&1; then
+  printf '%%{T4}%%{F%s}%s%%{F-}%%{T-} %%{F%s}n/a%%{F-}' "$C_DIM" "$ICON" "$C_FG_ALT"
+  exit 0
+fi
+
+best_util=-1
+best_temp=""
+while IFS=',' read -r idx util temp; do
+  idx=${idx//[[:space:]]/}
+  util=${util//[[:space:]]/}
+  temp=${temp//[[:space:]]/}
+  [[ "$idx" =~ ^[0-9]+$ && "$util" =~ ^[0-9]+$ && "$temp" =~ ^[0-9]+$ ]] || continue
+  if [ "$util" -gt "$best_util" ]; then
+    best_util="$util"
+    best_temp="$temp"
+  fi
+done < <(nvidia-smi --query-gpu=index,utilization.gpu,temperature.gpu \
+           --format=csv,noheader,nounits 2>/dev/null)
+
+if [ "$best_util" -lt 0 ]; then
+  printf '%%{T4}%%{F%s}%s%%{F-}%%{T-} %%{F%s}n/a%%{F-}' "$C_DIM" "$ICON" "$C_FG_ALT"
+  exit 0
+fi
+
+if [ "$best_util" -ge 90 ]; then
+  util_color="$C_RED"
+else
+  util_color="$C_FG"
+fi
+if [ "$best_temp" -ge 75 ]; then
+  temp_color="$C_RED"
+elif [ "$best_temp" -ge 60 ]; then
+  temp_color="$C_YELLOW"
+else
+  temp_color="$C_FG_ALT"
+fi
+
+printf '%%{T4}%%{F%s}%s%%{F-}%%{T-} %%{F%s}%s%%%%{F-} %%{F%s}%s°%%{F-}' \
+  "$C_DIM" "$ICON" "$util_color" "$best_util" "$temp_color" "$best_temp"

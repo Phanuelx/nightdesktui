@@ -1,0 +1,29 @@
+#!/usr/bin/env python3
+"""Date and time with a single clock icon, palette from the wallpaper."""
+import os
+import time
+
+colors = {
+    "C_FG": "#e6e8ea",
+    "C_FG_ALT": "#aeb8c2",
+    "C_DIM": "#7d98b0",
+}
+path = os.path.join(os.path.expanduser("~"), ".config", "polybar", "colors.sh")
+try:
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            if "=" in line and line.startswith("C_"):
+                key, value = line.split("=", 1)
+                colors[key.strip()] = value.strip().strip("'\"")
+except OSError:
+    pass
+
+now = time.localtime()
+day = time.strftime("%a %d %b", now).lower()
+clock = time.strftime("%H:%M", now)
+print(
+    f"%{{T4}}%{{F{colors['C_DIM']}}}\U000f0954%{{F-}}%{{T-}} "
+    f"%{{F{colors['C_FG_ALT']}}}{day}%{{F-}}  "
+    f"%{{F{colors['C_FG']}}}{clock}%{{F-}}",
+    end="",
+)
