@@ -26,6 +26,8 @@ SPINNER = "|/-\\"
 
 def level_role(volume):
     pct = volume * 100.0
+    if pct > 100.0:
+        return "orange"
     if pct >= 70:
         return "green"
     if pct >= 35:
@@ -148,7 +150,12 @@ class VolumeApp:
             entry["volume"] = volume
             entry["muted"] = muted
         pct = int(round(entry["volume"] * 100))
-        suffix = "  ·  muted" if entry["muted"] else ""
+        if entry["muted"]:
+            suffix = "  ·  muted"
+        elif entry["volume"] > 1.0:
+            suffix = "  ·  boosted"
+        else:
+            suffix = ""
         self.set_msg(f"{entry['name']}  ·  {pct}%{suffix}", "foreground-alt")
 
     def toggle_mute(self):
@@ -200,7 +207,8 @@ class VolumeApp:
 
     def draw_bar(self, scr, y, x, width, volume, accent, bg):
         width = max(1, width)
-        filled = int(round(max(0.0, min(1.0, volume)) * width))
+        level = max(0.0, min(audio.MAX_VOLUME, volume)) / audio.MAX_VOLUME
+        filled = int(round(level * width))
         if filled:
             tt.put(scr, y, x, "█" * filled, self.theme.attr(accent, bg, bold=True))
         if filled < width:
@@ -217,7 +225,7 @@ class VolumeApp:
             ]),
             ("VOLUME", [
                 ("Left / -", "lower selected output volume by 5%"),
-                ("Right / +", "raise selected output volume by 5%"),
+                ("Right / +", "raise selected output volume by 5% (max 150%)"),
                 ("m", "mute or unmute selected output"),
                 ("Enter", "make selected output the system default"),
                 ("r / F5", "refresh output list and volume levels"),
@@ -225,6 +233,7 @@ class VolumeApp:
             ("NOTES", [
                 ("default", "output used by new audio streams"),
                 ("outputs", "PipeWire sinks and combined output filters"),
+                ("limit", "volumes stop at 150% to protect speakers"),
                 ("mute icon", "output is currently muted"),
             ]),
         ]
@@ -317,6 +326,9 @@ class VolumeApp:
             if default["muted"]:
                 status = f"{pct}% · Muted"
                 status_role = "red"
+            elif default["volume"] > 1.0:
+                status = f"{pct}% boosted"
+                status_role = level_role(default["volume"])
             else:
                 status = f"{pct}%"
                 status_role = level_role(default["volume"])
@@ -328,7 +340,7 @@ class VolumeApp:
             if default is not None:
                 info = (f"Default: {default['name']}  ·  "
                         f"{len(self.outputs)} output{'s' if len(self.outputs) != 1 else ''}"
-                        f"  ·  WirePlumber")
+                        f"  ·  max {int(round(audio.MAX_VOLUME * 100))}%")
             else:
                 info = "Default: none"
             info_role = "foreground-alt"
@@ -413,7 +425,12 @@ class VolumeApp:
             entry = self.selected_entry()
             if entry is not None:
                 pct = int(round(entry["volume"] * 100))
-                state_txt = "muted" if entry["muted"] else "unmuted"
+                if entry["muted"]:
+                    state_txt = "muted"
+                elif entry["volume"] > 1.0:
+                    state_txt = "boosted"
+                else:
+                    state_txt = "unmuted"
                 left = f"{entry['name']}  ·  {pct}%  ·  {state_txt}"
                 left_attr = t.attr("dim")
             else:

@@ -4,6 +4,7 @@ import shutil
 import subprocess
 
 STEP_PERCENT = 5
+MAX_VOLUME = 1.5
 
 
 def have_wpctl():
@@ -73,7 +74,7 @@ def parse_volume(text):
         volume = float(match.group(1))
     except ValueError:
         return None, False
-    return max(0.0, min(1.0, volume)), "[MUTED]" in (text or "")
+    return max(0.0, min(MAX_VOLUME, volume)), "[MUTED]" in (text or "")
 
 
 def _default_sink_id():
@@ -153,7 +154,9 @@ def collect_outputs():
 
 def set_volume(device_id, delta):
     step = f"{STEP_PERCENT}%+" if delta > 0 else f"{STEP_PERCENT}%-"
-    rc, out, err = _run(["set-volume", str(device_id), step], timeout=5)
+    rc, out, err = _run(
+        ["set-volume", "-l", f"{MAX_VOLUME:g}", str(device_id), step],
+        timeout=5)
     return _result(rc, out, err)
 
 

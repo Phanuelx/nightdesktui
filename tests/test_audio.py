@@ -40,6 +40,8 @@ class AudioParserTests(unittest.TestCase):
     def test_parse_volume(self):
         self.assertEqual(audio.parse_volume("Volume: 0.45 [MUTED]"), (0.45, True))
         self.assertEqual(audio.parse_volume("Volume: 1.00"), (1.0, False))
+        self.assertEqual(audio.parse_volume("Volume: 1.50"), (1.5, False))
+        self.assertEqual(audio.parse_volume("Volume: 1.80"), (1.5, False))
         self.assertEqual(audio.parse_volume("bad output"), (None, False))
 
     def test_collect_outputs(self):
@@ -107,8 +109,8 @@ class AudioParserTests(unittest.TestCase):
             self.assertEqual(audio.set_default(35), (True, ""))
         finally:
             audio._run = old_run
-        self.assertEqual(calls[0], ["set-volume", "35", "5%+"])
-        self.assertEqual(calls[1], ["set-volume", "35", "5%-"])
+        self.assertEqual(calls[0], ["set-volume", "-l", "1.5", "35", "5%+"])
+        self.assertEqual(calls[1], ["set-volume", "-l", "1.5", "35", "5%-"])
         self.assertEqual(calls[2], ["set-mute", "35", "toggle"])
         self.assertEqual(calls[3], ["set-default", "35"])
 

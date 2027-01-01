@@ -76,8 +76,10 @@ Screenshots use a demo home directory with sample files.
   output, volume levels, mute state and a visual level bar.
 - Adjust the selected output by 5% with `Left`/`Right` or `-`/`+`, mute with
   `m`, make selected output the default with `Enter`, and refresh with `r`.
+  Volume stops at 150%; levels above 100% are shown as boosted in orange.
 - The Polybar volume icon opens this panel instead of toggling mute directly;
-  right-click still opens `pavucontrol` when installed.
+  right-click still opens `pavucontrol` when installed, and scrolling on the
+  icon adjusts volume by 5% up to the same 150% limit.
 - Muted outputs stay visible in Polybar with a mute icon and percentage.
 
 ### Wi-Fi
@@ -171,9 +173,9 @@ and GPU statistics, Wi-Fi and volume, the clock, then the tray and power
 button. Values stay in the foreground color while icons are dim, and accent
 colors are kept for state changes: temperature warnings, weak Wi-Fi, muted
 audio and the power button. Wi-Fi uses signal-strength icons, volume uses
-level icons from `wpctl` capped at 100% on the bar (scroll to adjust by 5%),
-and the GPU module shows the busiest NVIDIA GPU so multi-GPU systems stay
-compact. Clicking CPU or memory opens `btop`, GPU opens `nvtop`, and the
+level icons from `wpctl` capped at 150% on the bar (scroll to adjust by 5%,
+boosted values turn orange), and the GPU module shows the busiest NVIDIA GPU
+so multi-GPU systems stay compact. Clicking CPU or memory opens `btop`, GPU opens `nvtop`, and the
 network, volume and clock icons open the Night Desk panels.
 
 The optional `polybar-taskbar` module displays compact app icons for windows on
@@ -428,7 +430,7 @@ python3 -m unittest discover -s tests -v
 ## Repository layout
 
 ```text
-bin/              polybar-tui host, dashboard, files, apps, calendar, volume, taskbar, palette helper
+bin/              polybar-tui host, dashboard, files, apps, calendar, volume, taskbar, status scripts, palette helper
 lib/              tui_theme.py, tui_audio.py, tui_wifi.py, tui_taskbar.py, tui_ops.py, tui_state.py, tui_terminal.py, polybar_apps.py
 helpers/          x11-above.c
 examples/         Polybar modules, default palette files, autostart desktop entry

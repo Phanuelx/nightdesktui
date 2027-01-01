@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Default sink volume with a matching Nerd Font icon, capped at 100%.
+# Default sink volume with a matching Nerd Font icon, capped at 150%.
 set -u
 export LC_ALL=C
 
 COLORS_SH="$HOME/.config/polybar/colors.sh"
-C_FG="#e6e8ea"; C_DIM="#7d98b0"; C_RED="#dd9488"
+C_FG="#e6e8ea"; C_DIM="#7d98b0"; C_ORANGE="#e1b18e"; C_RED="#dd9488"
 [ -r "$COLORS_SH" ] && . "$COLORS_SH"
 
 if ! command -v wpctl >/dev/null 2>&1; then
@@ -15,7 +15,7 @@ fi
 info=$(wpctl get-volume @DEFAULT_AUDIO_SINK@ 2>/dev/null)
 [ -n "$info" ] || { printf ''; exit 0; }
 
-vol=$(awk '{ v = $2 * 100; if (v > 100) v = 100; printf "%d", v + 0.5 }' <<< "$info")
+vol=$(awk '{ v = $2 * 100; if (v > 150) v = 150; printf "%d", v + 0.5 }' <<< "$info")
 
 if [[ "$info" == *MUTED* ]]; then
   printf '%%{T4}%%{F%s}󰝟%%{F-}%%{T-} %%{F%s}%s%%%%{F-}' "$C_RED" "$C_RED" "$vol"
@@ -29,4 +29,10 @@ elif [ "$vol" -ge 20 ]; then
 else
   icon="󰕿"
 fi
-printf '%%{T4}%%{F%s}%s%%{F-}%%{T-} %%{F%s}%s%%%%{F-}' "$C_DIM" "$icon" "$C_FG" "$vol"
+
+if [ "$vol" -gt 100 ]; then
+  value_color="$C_ORANGE"
+else
+  value_color="$C_FG"
+fi
+printf '%%{T4}%%{F%s}%s%%{F-}%%{T-} %%{F%s}%s%%%%{F-}' "$C_DIM" "$icon" "$value_color" "$vol"

@@ -167,7 +167,7 @@ esac
             out = _drain(master, 0.5)
             with open(log, encoding="utf-8") as fh:
                 writes = fh.read()
-            self.assertIn("set-volume 35 5%+", writes)
+            self.assertIn("set-volume -l 1.5 35 5%+", writes)
             os.write(master, b"m")
             _drain(master, 0.5)
             with open(log, encoding="utf-8") as fh:
